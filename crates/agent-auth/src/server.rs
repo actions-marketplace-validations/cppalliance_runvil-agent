@@ -38,6 +38,22 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(15);
 const CSP_HEADER: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'";
 
+/// Display-safe snapshot of the local Runvil MCP HTTP service shown in the
+/// console's **MCP Servers** tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LocalServiceSummary {
+    /// Whether the OS login service is registered.
+    pub installed: bool,
+    /// Whether a live daemon answered `/health` when the console launched.
+    pub running: bool,
+    /// Active daemon port (when running) or configured default port.
+    pub port: u16,
+    /// Loopback MCP Streamable HTTP URL (`http://127.0.0.1:<port>/mcp`).
+    pub mcp_url: String,
+    /// Ready-to-paste `mcp.json` snippet for Cursor and compatible clients.
+    pub mcp_snippet: String,
+}
+
 /// Configuration options for [`run_console`].
 #[derive(Debug, Clone)]
 pub struct ConsoleOptions {
@@ -51,6 +67,8 @@ pub struct ConsoleOptions {
     pub oauth_authorize_override: Option<String>,
     /// Optional override for OpenRouter's OAuth token URL (used in tests).
     pub oauth_token_override: Option<String>,
+    /// Optional snapshot of the local Runvil MCP HTTP service for display.
+    pub local_service: Option<LocalServiceSummary>,
 }
 
 impl Default for ConsoleOptions {
@@ -61,6 +79,7 @@ impl Default for ConsoleOptions {
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             oauth_authorize_override: None,
             oauth_token_override: None,
+            local_service: None,
         }
     }
 }
@@ -105,6 +124,7 @@ struct ServerState {
     focus: Option<String>,
     oauth_authorize_override: Option<String>,
     oauth_token_override: Option<String>,
+    local_service: Option<LocalServiceSummary>,
     registry_origin: Option<Url>,
     pkce: Arc<Mutex<Option<PkceSession>>>,
     shutdown_tx: watch::Sender<bool>,
@@ -135,6 +155,7 @@ struct StatusPayload {
     config_usage: Option<ConfigUsage>,
     mcp_servers: Vec<McpServerStatus>,
     mcp_override_active: bool,
+    local_service: Option<LocalServiceSummary>,
 }
 
 #[derive(Deserialize)]
@@ -238,6 +259,7 @@ pub(crate) async fn start_console(
         focus,
         oauth_authorize_override: options.oauth_authorize_override,
         oauth_token_override: options.oauth_token_override,
+        local_service: options.local_service,
         registry_origin: None,
         pkce: Arc::new(Mutex::new(None)),
         shutdown_tx: shutdown_tx.clone(),
@@ -514,6 +536,7 @@ async fn handle_status(state: &ServerState) -> HttpResponse {
             config_usage,
             mcp_servers,
             mcp_override_active: mcp::override_active(),
+            local_service: state.local_service.clone(),
         }),
         Ok(Err(err)) => json_error(500, "Internal Server Error", &err.to_string()),
         Err(_) => json_error(500, "Internal Server Error", "status read task failed"),
@@ -1247,6 +1270,7 @@ mod tests {
             focus: None,
             oauth_authorize_override: None,
             oauth_token_override: None,
+            local_service: None,
             registry_origin: None,
             pkce: Arc::new(Mutex::new(None)),
             shutdown_tx,
@@ -1356,6 +1380,7 @@ mod tests {
                 idle_timeout: Duration::from_secs(30),
                 oauth_authorize_override: None,
                 oauth_token_override: None,
+                local_service: None,
             },
         )
         .await
@@ -1461,6 +1486,7 @@ mod tests {
                 oauth_token_override: Some(format!(
                     "http://127.0.0.1:{mock_port}/api/v1/auth/keys"
                 )),
+                local_service: None,
             },
         )
         .await
@@ -1535,6 +1561,15 @@ mod tests {
             ConsoleOptions {
                 open_browser: false,
                 idle_timeout: Duration::from_secs(30),
+                local_service: Some(super::LocalServiceSummary {
+                    installed: true,
+                    running: true,
+                    port: 8190,
+                    mcp_url: String::from("http://127.0.0.1:8190/mcp"),
+                    mcp_snippet: String::from(
+                        "{\"mcpServers\":{\"runvil\":{\"url\":\"http://127.0.0.1:8190/mcp\"}}}",
+                    ),
+                }),
                 ..ConsoleOptions::default()
             },
         )
@@ -1577,6 +1612,12 @@ mod tests {
         let status: Value = serde_json::from_str(&status_raw).unwrap();
         assert!(status["config_usage"]["used_bytes"].as_u64().unwrap() > 0);
         assert_eq!(status["config_usage"]["limit_bytes"], 2560);
+        assert_eq!(status["local_service"]["installed"], true);
+        assert_eq!(status["local_service"]["running"], true);
+        assert_eq!(
+            status["local_service"]["mcp_url"],
+            "http://127.0.0.1:8190/mcp"
+        );
 
         // Verify refuses retained header when URL changes (trailing slash counts).
         let bad_verify = client

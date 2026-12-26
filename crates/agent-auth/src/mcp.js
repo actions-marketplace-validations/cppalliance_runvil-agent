@@ -1302,6 +1302,45 @@ export function createMcpController(ctx) {
     return card;
   }
 
+  function buildLocalServiceCard(state) {
+    const svc = state.localService;
+    if (!svc) return null;
+    const card = el('div', 'glass-card mcp-service-card');
+    card.id = 'localServiceCard';
+
+    const head = el('div', 'mcp-service-head');
+    const left = el('div', 'mcp-service-title-row');
+    left.append(
+      el('span', svc.running ? 'led led--green' : 'led'),
+      el('span', 'mcp-paste-title', 'Local Runvil Service'),
+      el('span', `chip ${svc.running ? 'chip--ok' : ''}`, svc.running ? 'Running' : 'Stopped'),
+      el('span', 'chip', svc.installed ? 'Installed' : 'Not installed'),
+    );
+    const copyBtn = el('button', 'button button-outline', 'Copy JSON');
+    copyBtn.type = 'button';
+    copyBtn.id = 'copyLocalServiceBtn';
+    copyBtn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(svc.mcp_snippet);
+        ctx.showToast('Copied Runvil MCP JSON snippet.', 'success');
+      } catch {
+        ctx.showToast('Clipboard unavailable; copy the JSON snippet below manually.', 'warning');
+      }
+    });
+    head.append(left, copyBtn);
+
+    const meta = el(
+      'div',
+      'mcp-service-meta',
+      `${svc.mcp_url} · Snapshot at console launch. Use HTTP when the OS service is installed; run "runvil service install" or "runvil service uninstall" from a terminal to change registration.`,
+    );
+    const pre = el('pre', 'mcp-service-snippet', svc.mcp_snippet);
+    pre.id = 'localServiceSnippet';
+
+    card.append(head, meta, pre);
+    return card;
+  }
+
   function renderMcpView(root) {
     const state = ctx.getState();
     if (state.mcpOverrideActive) {
@@ -1352,6 +1391,8 @@ export function createMcpController(ctx) {
       root.append(card);
     }
     root.append(buildPasteCard(state));
+    const serviceCard = buildLocalServiceCard(state);
+    if (serviceCard) root.append(serviceCard);
   }
 
   function renderServerRow(server) {

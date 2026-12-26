@@ -5,11 +5,13 @@ use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
 use std::process::ExitCode;
 
 use agent_auth::{
-    ConsoleOptions, CredentialSource, CredentialStatus, CredentialStore, Dialect, Provider,
-    VALID_ROLES, VerifyOutcome, catalog, discover_models, find_provider, login_openrouter_pkce,
-    parse_role, read_secret_line, run_console, verify_credential,
+    ConsoleOptions, CredentialSource, CredentialStatus, CredentialStore, Dialect,
+    LocalServiceSummary, Provider, VALID_ROLES, VerifyOutcome, catalog, discover_models,
+    find_provider, login_openrouter_pkce, parse_role, read_secret_line, run_console,
+    verify_credential,
 };
 use agent_host::{HostFailure, Redactor};
+use agent_service::{ServiceConfig, cursor_http_mcp_snippet, service_status};
 use runvil_types::{Error, ErrorCode, ErrorFact};
 use serde::Serialize;
 use serde_json::Value;
@@ -135,11 +137,28 @@ pub(crate) async fn maybe_recover_interactively(
     has_key.then_some(entry.id)
 }
 
+async fn load_local_service_summary() -> Option<LocalServiceSummary> {
+    let cfg = ServiceConfig::default();
+    let status = service_status(&cfg).await.ok()?;
+    let (running, port, mcp_url) = status.daemon.as_ref().map_or_else(
+        || (false, cfg.effective_port(), status.mcp_url.clone()),
+        |daemon| (true, daemon.port, daemon.mcp_url()),
+    );
+    Some(LocalServiceSummary {
+        installed: status.installed,
+        running,
+        port,
+        mcp_url,
+        mcp_snippet: cursor_http_mcp_snippet(port),
+    })
+}
+
 async fn run_ui(args: AuthUiArgs) -> Result<(), (Diagnostic, ErrorFormat)> {
     let store = CredentialStore::open_default();
     let options = ConsoleOptions {
         focus: args.focus,
         open_browser: !args.no_open,
+        local_service: load_local_service_summary().await,
         ..ConsoleOptions::default()
     };
     run_console(store, options)

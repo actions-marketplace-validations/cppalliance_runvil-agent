@@ -191,6 +191,15 @@ pub async fn service_status(config: &ServiceConfig) -> Result<ServiceStatus, Ser
 }
 
 /// Returns a compact JSON snippet for Cursor's `.cursor/mcp.json` configuring
+/// only the loopback HTTP MCP URL (`http://127.0.0.1:<port>/mcp`).
+#[must_use]
+pub fn cursor_http_mcp_snippet(port: u16) -> String {
+    format!(
+        "{{\n  \"mcpServers\": {{\n    \"runvil\": {{\n      \"url\": \"http://127.0.0.1:{port}/mcp\"\n    }}\n  }}\n}}"
+    )
+}
+
+/// Returns a compact JSON snippet for Cursor's `.cursor/mcp.json` configuring
 /// both the loopback HTTP MCP URL (`http://127.0.0.1:<port>/mcp`) and the
 /// `stdio` fallback (`runvil mcp`).
 #[must_use]
@@ -788,6 +797,16 @@ mod tests {
             "{unit}"
         );
         assert!(unit.contains("WantedBy=default.target"), "{unit}");
+    }
+
+    #[test]
+    fn cursor_http_mcp_snippet_contains_only_http_entry() {
+        let snippet = cursor_http_mcp_snippet(8190);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&snippet).expect("snippet must be valid JSON");
+        let servers = parsed["mcpServers"].as_object().expect("mcpServers object");
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers["runvil"]["url"], "http://127.0.0.1:8190/mcp");
     }
 
     #[test]

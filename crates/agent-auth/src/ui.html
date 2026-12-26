@@ -1050,6 +1050,40 @@ html, body {
 .mcp-paste-details[open] .mcp-paste-summary {
   margin-bottom: 8px;
 }
+.mcp-service-card {
+  padding: 12px 14px;
+  margin-top: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mcp-service-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.mcp-service-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.mcp-service-meta {
+  font-size: var(--font-size-xs);
+  color: var(--cursor-text-tertiary);
+}
+.mcp-service-snippet {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--cursor-stroke-tertiary);
+  border-radius: var(--radius);
+  background: var(--cursor-bg-input-field);
+  color: var(--cursor-text-secondary);
+  font-family: var(--code-font);
+  font-size: var(--font-size-xs);
+  overflow-x: auto;
+}
 .registry-search-bar {
   display: flex;
   gap: var(--space-2);
@@ -1366,6 +1400,7 @@ html, body {
     configUsage: null,
     mcpServers: [],
     mcpOverrideActive: false,
+    localService: null,
     discovered: [],
     loadingModels: false,
     filter: 'all',
@@ -1866,6 +1901,7 @@ html, body {
     state.configUsage = res.config_usage ?? null;
     state.mcpServers = res.mcp_servers ?? [];
     state.mcpOverrideActive = Boolean(res.mcp_override_active);
+    state.localService = res.local_service ?? null;
     // A provider save can finish while a role edit is still pending.
     const edits = roleUpdates();
     state.roles = res.roles || {};

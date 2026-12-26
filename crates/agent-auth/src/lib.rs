@@ -28,6 +28,7 @@ pub use runvil_keys::{
 
 pub use crate::browser::read_secret_line;
 pub use crate::server::ConsoleOptions;
+pub use crate::server::LocalServiceSummary;
 pub use crate::server::login_openrouter_pkce;
 pub use crate::server::run_console;
 pub use crate::verify::DiscoveredModel;

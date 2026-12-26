@@ -23,6 +23,13 @@ class ConsoleTest(unittest.TestCase):
         self.providers = [self.provider("alpha")]
         self.mcp_servers = []
         self.config_usage = {"used_bytes": 120, "limit_bytes": 2560}
+        self.local_service = {
+            "installed": True,
+            "running": True,
+            "port": 8190,
+            "mcp_url": "http://127.0.0.1:8190/mcp",
+            "mcp_snippet": '{\n  "mcpServers": {\n    "runvil": {\n      "url": "http://127.0.0.1:8190/mcp"\n    }\n  }\n}',
+        }
         self.done_requests = 0
         self.page.add_init_script("window.close = () => {};")
         self.page.route("**/*", self.respond)
@@ -33,7 +40,8 @@ class ConsoleTest(unittest.TestCase):
         if url.endswith("/api/status"):
             route.fulfill(json={"providers": self.providers, "roles": {}, "focus": "alpha",
                                 "storage_label": "Memory", "config_usage": self.config_usage,
-                                "mcp_servers": self.mcp_servers, "mcp_override_active": False})
+                                "mcp_servers": self.mcp_servers, "mcp_override_active": False,
+                                "local_service": self.local_service})
         elif url.endswith("/api/done"):
             self.done_requests += 1
             route.fulfill(json={"ok": True})
@@ -317,6 +325,26 @@ class ConsoleTest(unittest.TestCase):
         expect(self.page.locator("#compactConfigUsage")).to_be_visible()
         self.page.locator('#compactNav [data-filter="mcp"]').click()
         expect(self.page.locator("#sectionHeading")).to_have_text("MCP Servers")
+
+    def test_local_service_card_renders_and_copies_snippet(self):
+        self.page.add_init_script(
+            "window.__copied = ''; Object.defineProperty(navigator, 'clipboard', "
+            "{ value: { writeText: async (text) => { window.__copied = text; } }, configurable: true });"
+        )
+        self.page.goto("http://console.test/")
+        self.page.locator('button.nav-item[data-filter="mcp"]').click()
+        card = self.page.locator("#localServiceCard")
+        expect(card).to_be_visible()
+        expect(card).to_contain_text("Local Runvil Service")
+        expect(card).to_contain_text("Running")
+        expect(card).to_contain_text("Installed")
+        expect(card).to_contain_text("http://127.0.0.1:8190/mcp")
+        snippet = self.page.locator("#localServiceSnippet").inner_text()
+        parsed = json.loads(snippet)
+        self.assertEqual(list(parsed["mcpServers"].keys()), ["runvil"])
+        self.assertEqual(parsed["mcpServers"]["runvil"]["url"], "http://127.0.0.1:8190/mcp")
+        self.page.locator("#copyLocalServiceBtn").click()
+        self.page.wait_for_function("window.__copied.includes('http://127.0.0.1:8190/mcp')")
 
     def test_paste_json_single_tolerant_and_multi_import(self):
         self.page.locator('button.nav-item[data-filter="mcp"]').click()

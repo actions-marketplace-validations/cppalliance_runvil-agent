@@ -4,8 +4,8 @@ use std::fmt::Write as _;
 
 use agent_mcp::{BridgeOptions, McpError, ServeOptions, run_stdio_bridge, serve};
 use agent_service::{
-    ServiceConfig, ServiceError, cursor_mcp_snippet, default_port, ensure_running, install_service,
-    run_dir, service_status, stop_daemon, uninstall_service,
+    ServiceConfig, ServiceError, cursor_http_mcp_snippet, default_port, ensure_running,
+    install_service, run_dir, service_status, stop_daemon, uninstall_service,
 };
 
 use crate::cli::{McpArgs, ServeArgs, ServiceAction, ServiceArgs};
@@ -100,7 +100,11 @@ async fn run_service_install(
         out,
         "\nAdd to `.cursor/mcp.json` (or Claude Code / Codex config):"
     );
-    let _ = writeln!(out, "{}", cursor_mcp_snippet(port));
+    let _ = writeln!(out, "{}", cursor_http_mcp_snippet(port));
+    let _ = writeln!(
+        out,
+        "(Optional stdio fallback when the service is not installed and `runvil` is on PATH: {{\"command\": \"runvil\", \"args\": [\"mcp\"]}})"
+    );
     Ok(Some(out))
 }
 
