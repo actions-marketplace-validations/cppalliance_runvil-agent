@@ -9,21 +9,23 @@ mod output;
 mod plugin_sets;
 mod rag;
 mod workspace;
-pub use workspace::{FileGrants, Origin, Startup, Workspace, WorkspaceInfo};
+pub use workspace::{FileGrants, Origin, Workspace, WorkspaceInfo};
 #[cfg(test)]
 mod routing_tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use runvil::harness::{RunId, RunRecorder};
 use runvil::plugin::{Pack, PackInfo, ToolContext};
 use runvil::vfs::{RealBackend, VfsRef};
 use runvil::{Harness, Host, Prompt, RunControl, RunReport, RunSetup};
+use runvil_client::{Broker, BrokerPool};
 use runvil_journal::{
     BreakpointHit, Journal, JournalError, Launch, RecordObserver, Session, TokenTotals,
 };
@@ -43,16 +45,133 @@ use crate::redact::Redactor;
 use crate::sys;
 use crate::trace::{NoopRecorder, TraceRecorder, TraceRunHeader, TraceTarget};
 
-pub use self::broker::{ModelOptions, SharedRuntime};
+pub use self::broker::ModelOptions;
 pub use self::journal::{
     JournalOptions, ReplaySpec, configured_journal_path, resolve_journal_path,
 };
-use self::plugin_sets::{Approved, Selection};
+use self::plugin_sets::{Approved, HostScopeId, PluginSets, Selection};
 
 const CANCEL_GRACE_WINDOW: Duration = Duration::from_secs(2);
 const DROP_GRACE_WINDOW: Duration = Duration::from_millis(250);
 pub(crate) const CHECKPOINT_PENDING: &str =
     "journal checkpoint pending; keep the WAL files with the database until checkpointing succeeds";
+
+/// Decide once which external services may start for this application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Startup {
+    /// Start configured connections immediately for a daemon or a new run.
+    Live,
+    /// Check, render help, or play recorded work without loading credentials.
+    Offline,
+    /// Resolve credentials now but wait for live work before contacting MCP servers.
+    Continuation,
+}
+
+#[derive(Clone)]
+struct CredentialPolicy {
+    no_keyring: bool,
+    vault: Option<PathBuf>,
+}
+
+/// Process-wide shared runtime state hoisted across concurrent
+/// [`crate::execute_shared`] prompt runs:
+/// - After [`Self::start`], standalone requests share a default Host and each
+///   open workspace retains its own Host. Unstarted callers can opt into
+///   shared attachments with [`Self::open_host_scope`].
+/// - One direct broker for the current defaults. Overrides and replay share
+///   its HTTP connections and credential-scoped pacing through [`BrokerPool`].
+/// - A started application shares Plugin instances and credentials across Hosts.
+///   Workspaces restrict access when they attach. Each run gets its own catalog.
+/// - In-process active SQLite journal path guard preventing intra-process
+///   lock races when two concurrent runs target the same journal file.
+#[derive(Clone, Default)]
+pub struct SharedRuntime {
+    plugins: Arc<PluginSets>,
+    application: Option<Arc<workspace::Application>>,
+    scope: Option<Arc<HostScopeId>>,
+    credentials: Option<CredentialPolicy>,
+    pool: BrokerPool,
+    default_broker: Arc<tokio::sync::Mutex<Option<Arc<Broker>>>>,
+    active_journals: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+impl fmt::Debug for SharedRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let active_journals = self
+            .active_journals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        f.debug_struct("SharedRuntime")
+            .field("pool", &self.pool)
+            .field("active_journals", &active_journals)
+            .field("scoped", &self.scope.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SharedRuntime {
+    /// Creates an empty [`SharedRuntime`] pool.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Select the credential store before [`Self::start`]. A started application
+    /// retains its snapshot for its entire lifetime, including cloned handles.
+    #[must_use]
+    pub fn with_run_credentials(mut self, no_keyring: bool, vault: Option<PathBuf>) -> Self {
+        self.credentials = Some(CredentialPolicy { no_keyring, vault });
+        self
+    }
+
+    fn acquire_journal_path(&self, path: &Path) -> Result<JournalPathGuard, JournalError> {
+        if path.as_os_str() == ":memory:" {
+            return Ok(JournalPathGuard {
+                set: Arc::clone(&self.active_journals),
+                key: None,
+            });
+        }
+        let key = normalize_journal_key(path);
+        let mut guard = self
+            .active_journals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !guard.insert(key.clone()) {
+            return Err(JournalError::InUse);
+        }
+        Ok(JournalPathGuard {
+            set: Arc::clone(&self.active_journals),
+            key: Some(key),
+        })
+    }
+}
+
+struct JournalPathGuard {
+    set: Arc<Mutex<HashSet<PathBuf>>>,
+    key: Option<PathBuf>,
+}
+
+impl Drop for JournalPathGuard {
+    fn drop(&mut self) {
+        if let Some(ref key) = self.key {
+            let mut guard = self.set.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.remove(key);
+        }
+    }
+}
+
+fn normalize_journal_key(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    path.to_path_buf()
+}
 
 /// Request parameters for executing, checking, or replaying a Runvil prompt.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -106,90 +225,6 @@ impl RunRequest {
         let mut redactor = Redactor::from_env(None);
         self.model.add_secrets(&mut redactor);
         redactor
-    }
-}
-
-impl ModelOptions {
-    fn resolve_credentials(
-        &mut self,
-        store: &runvil_keys::KeyStore,
-        no_keyring: bool,
-    ) -> Result<(), Error> {
-        self.resolve_credentials_with(store, no_keyring, broker::non_empty_env)
-    }
-
-    fn resolve_credentials_with(
-        &mut self,
-        store: &runvil_keys::KeyStore,
-        no_keyring: bool,
-        read_env: impl Fn(&str) -> Option<String>,
-    ) -> Result<(), Error> {
-        if self.offline {
-            return Ok(());
-        }
-        let explicit_key = self.brave_key.clone();
-        if explicit_key.as_deref() == Some("") {
-            let err = runvil_types::SecretString::new("")
-                .map_err(|err| with_fact(err, ErrorFact::Reason, "brave_auth"));
-            err?;
-        }
-        let caller_url = self.stored_brave_url.clone();
-        let resolved_env = |name: &str| match name {
-            "BRAVE_API_KEY" if explicit_key.is_some() => explicit_key.clone(),
-            "BRAVE_SEARCH_BASE_URL" => read_env(name).or_else(|| caller_url.clone()),
-            _ => read_env(name),
-        };
-        let lookup = if no_keyring {
-            store.resolver().environment_only()
-        } else {
-            store.resolver()
-        };
-        let resolved = lookup.with_environment(resolved_env).resolve()?;
-        self.hub = resolved
-            .huggingface
-            .as_ref()
-            .map(|hub| (hub.base_url.url().to_owned(), hub.token.clone()));
-        self.endpoints.clone_from(&resolved.endpoints);
-        self.invalid_endpoint_urls
-            .clone_from(&resolved.invalid_endpoint_urls);
-        if let Some(error) = resolved.endpoint_error("brave") {
-            if explicit_key.is_some() || resolved.brave_key_configured() {
-                return Err(broker::brave_base_url_error(error.clone()));
-            }
-            self.brave_key = None;
-            self.stored_brave_url = None;
-        } else if let Some(brave) = resolved.brave() {
-            if explicit_key.is_none() {
-                self.brave_key = brave.key.as_ref().map(|s| s.expose_secret().to_owned());
-            }
-            if self.brave_key.is_some() {
-                self.stored_brave_url = Some(brave.base_url.url().to_owned());
-            }
-        }
-        if no_keyring {
-            return Ok(());
-        }
-        let explicit = self.model.is_some() || read_env("RUNVIL_MODEL").is_some();
-        for (role, target) in &resolved.role_models {
-            if role != "default" || !explicit {
-                self.stored_role_models
-                    .entry(role.clone())
-                    .or_insert_with(|| target.clone());
-            }
-        }
-        Ok(())
-    }
-
-    fn add_secrets(&self, redactor: &mut Redactor) {
-        if let Some((_, Some(token))) = &self.hub {
-            redactor.add_secret(token.expose_secret());
-        }
-        if let Some(key) = &self.brave_key {
-            redactor.add_secret(key);
-        }
-        for key in self.endpoints.iter().filter_map(|ep| ep.key()) {
-            redactor.add_secret(key.expose_secret());
-        }
     }
 }
 
@@ -411,7 +446,7 @@ struct JournalState {
     pinned: Option<journal::Pinned>,
     abandon_pending: bool,
     pre_resolved_args: Option<String>,
-    _path_guard: Option<broker::JournalPathGuard>,
+    _path_guard: Option<JournalPathGuard>,
 }
 
 impl JournalState {
@@ -722,10 +757,7 @@ async fn assemble_host(
     request: RunRequest,
     discovery: PromptDiscovery,
     discovered_plugins: DiscoveredPlugins,
-    replay: (
-        Option<journal::ReplayPreflight>,
-        Option<broker::JournalPathGuard>,
-    ),
+    replay: (Option<journal::ReplayPreflight>, Option<JournalPathGuard>),
     redactor: Redactor,
     hooks: SharedHooks,
 ) -> Result<(Arc<Host>, ExecEnv), HostFailure> {
@@ -905,7 +937,7 @@ async fn prepare_journal_state(
     discovery: &PromptDiscovery,
     raw_model: Option<&str>,
     replay_preflight: Option<journal::ReplayPreflight>,
-    replay_guard: Option<broker::JournalPathGuard>,
+    replay_guard: Option<JournalPathGuard>,
     runtime: &SharedRuntime,
 ) -> Result<(JournalState, Vec<String>), HostError> {
     let explicit_journal = journal::configured_journal_path(request.journal.journal.as_deref());
@@ -2280,7 +2312,7 @@ mod tests {
                 Some("runpod/a/model"),
                 None,
                 &mut Redactor::default(),
-                &SharedRuntime::new(),
+                &BrokerPool::default(),
                 None,
                 None,
             )
@@ -2316,7 +2348,7 @@ mod tests {
                 Some("google/model"),
                 None,
                 &mut redactor,
-                &runtime,
+                &runtime.pool,
                 None,
                 None,
             )

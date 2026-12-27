@@ -79,7 +79,7 @@ fn check_provider_key(expected: &str) {
             Some("openai/test"),
             None,
             &mut redactor,
-            &SharedRuntime::new(),
+            &BrokerPool::default(),
             None,
             None,
         );
@@ -117,7 +117,7 @@ fn fresh_runs_require_a_direct_selection_only_when_live() {
             model,
             None,
             &mut Redactor::default(),
-            &SharedRuntime::new(),
+            &BrokerPool::default(),
             None,
             None,
         )
@@ -257,7 +257,7 @@ async fn replay_and_fresh_runs_share_workspace_and_request_precedence() {
                 &options,
                 raw.as_deref(),
                 &mut Redactor::default(),
-                &runtime,
+                &runtime.pool,
                 None,
             )
             .unwrap();

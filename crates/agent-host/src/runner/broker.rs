@@ -1,122 +1,23 @@
 //! Agent model selection, direct broker snapshots and Brave Search.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
 use std::num::NonZeroU64;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use harness_client::{DEFAULT_BRAVE_BASE_URL, RateLimit, WebSearchResource};
 use runvil::harness::RunModels;
 use runvil_client::{Broker, BrokerConfig, BrokerPool, Endpoint};
-use runvil_journal::JournalError;
 use runvil_types::{
     Error, ErrorCode, ErrorFact, InferenceBroker, ModelId, ModelRole, OfflineBroker, SecretString,
     with_fact,
 };
 use url::Url;
 
-use super::live::CredentialPolicy;
-use super::plugin_sets::{HostScopeId, PluginSets};
 use crate::progress::RunCancel;
 use crate::redact::Redactor;
-
-/// Process-wide shared runtime state hoisted across concurrent
-/// [`crate::execute_shared`] prompt runs:
-/// - After [`Self::start`], standalone requests share a default Host and each
-///   open workspace retains its own Host. Unstarted callers can opt into
-///   shared attachments with [`Self::open_host_scope`].
-/// - One direct broker for the current defaults. Overrides and replay share
-///   its HTTP connections and credential-scoped pacing through [`BrokerPool`].
-/// - A started application shares Plugin instances and credentials across Hosts.
-///   Workspaces restrict access when they attach. Each run gets its own catalog.
-/// - In-process active SQLite journal path guard preventing intra-process
-///   lock races when two concurrent runs target the same journal file.
-#[derive(Clone, Default)]
-pub struct SharedRuntime {
-    pub(super) plugins: Arc<PluginSets>,
-    pub(super) application: Option<Arc<super::workspace::Application>>,
-    pub(super) scope: Option<Arc<HostScopeId>>,
-    pub(super) credentials: Option<CredentialPolicy>,
-    pub(super) pool: BrokerPool,
-    pub(super) default_broker: Arc<tokio::sync::Mutex<Option<Arc<Broker>>>>,
-    active_journals: Arc<Mutex<HashSet<PathBuf>>>,
-}
-
-impl fmt::Debug for SharedRuntime {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let active_journals = self
-            .active_journals
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len();
-        f.debug_struct("SharedRuntime")
-            .field("pool", &self.pool)
-            .field("active_journals", &active_journals)
-            .field("scoped", &self.scope.is_some())
-            .finish_non_exhaustive()
-    }
-}
-
-impl SharedRuntime {
-    /// Creates an empty [`SharedRuntime`] pool.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub(super) fn acquire_journal_path(
-        &self,
-        path: &Path,
-    ) -> Result<JournalPathGuard, JournalError> {
-        if path.as_os_str() == ":memory:" {
-            return Ok(JournalPathGuard {
-                set: Arc::clone(&self.active_journals),
-                key: None,
-            });
-        }
-        let key = normalize_journal_key(path);
-        let mut guard = self
-            .active_journals
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !guard.insert(key.clone()) {
-            return Err(JournalError::InUse);
-        }
-        Ok(JournalPathGuard {
-            set: Arc::clone(&self.active_journals),
-            key: Some(key),
-        })
-    }
-}
-
-pub(super) struct JournalPathGuard {
-    set: Arc<Mutex<HashSet<PathBuf>>>,
-    key: Option<PathBuf>,
-}
-
-impl Drop for JournalPathGuard {
-    fn drop(&mut self) {
-        if let Some(ref key) = self.key {
-            let mut guard = self.set.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.remove(key);
-        }
-    }
-}
-
-fn normalize_journal_key(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
-    }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-        && let Ok(canon_parent) = std::fs::canonicalize(parent)
-    {
-        return canon_parent.join(name);
-    }
-    path.to_path_buf()
-}
 
 const MODEL_RECEIVE_TIMEOUT: Duration = Duration::from_secs(300);
 const MODEL_MAX_RESPONSE_BYTES: NonZeroU64 = {
@@ -171,6 +72,88 @@ impl ModelOptions {
         self.stored_brave_url =
             read("BRAVE_SEARCH_BASE_URL").or_else(|| self.stored_brave_url.take());
     }
+
+    pub(super) fn resolve_credentials(
+        &mut self,
+        store: &runvil_keys::KeyStore,
+        no_keyring: bool,
+    ) -> Result<(), Error> {
+        self.resolve_credentials_with(store, no_keyring, non_empty_env)
+    }
+
+    pub(super) fn resolve_credentials_with(
+        &mut self,
+        store: &runvil_keys::KeyStore,
+        no_keyring: bool,
+        read_env: impl Fn(&str) -> Option<String>,
+    ) -> Result<(), Error> {
+        if self.offline {
+            return Ok(());
+        }
+        let explicit_key = self.brave_key.clone();
+        if explicit_key.as_deref() == Some("") {
+            let err = runvil_types::SecretString::new("")
+                .map_err(|err| with_fact(err, ErrorFact::Reason, "brave_auth"));
+            err?;
+        }
+        let caller_url = self.stored_brave_url.clone();
+        let resolved_env = |name: &str| match name {
+            "BRAVE_API_KEY" if explicit_key.is_some() => explicit_key.clone(),
+            "BRAVE_SEARCH_BASE_URL" => read_env(name).or_else(|| caller_url.clone()),
+            _ => read_env(name),
+        };
+        let lookup = if no_keyring {
+            store.resolver().environment_only()
+        } else {
+            store.resolver()
+        };
+        let resolved = lookup.with_environment(resolved_env).resolve()?;
+        self.hub = resolved
+            .huggingface
+            .as_ref()
+            .map(|hub| (hub.base_url.url().to_owned(), hub.token.clone()));
+        self.endpoints.clone_from(&resolved.endpoints);
+        self.invalid_endpoint_urls
+            .clone_from(&resolved.invalid_endpoint_urls);
+        if let Some(error) = resolved.endpoint_error("brave") {
+            if explicit_key.is_some() || resolved.brave_key_configured() {
+                return Err(brave_base_url_error(error.clone()));
+            }
+            self.brave_key = None;
+            self.stored_brave_url = None;
+        } else if let Some(brave) = resolved.brave() {
+            if explicit_key.is_none() {
+                self.brave_key = brave.key.as_ref().map(|s| s.expose_secret().to_owned());
+            }
+            if self.brave_key.is_some() {
+                self.stored_brave_url = Some(brave.base_url.url().to_owned());
+            }
+        }
+        if no_keyring {
+            return Ok(());
+        }
+        let explicit = self.model.is_some() || read_env("RUNVIL_MODEL").is_some();
+        for (role, target) in &resolved.role_models {
+            if role != "default" || !explicit {
+                self.stored_role_models
+                    .entry(role.clone())
+                    .or_insert_with(|| target.clone());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn add_secrets(&self, redactor: &mut Redactor) {
+        if let Some((_, Some(token))) = &self.hub {
+            redactor.add_secret(token.expose_secret());
+        }
+        if let Some(key) = &self.brave_key {
+            redactor.add_secret(key);
+        }
+        for key in self.endpoints.iter().filter_map(|ep| ep.key()) {
+            redactor.add_secret(key.expose_secret());
+        }
+    }
 }
 
 pub(super) struct BrokerResolution {
@@ -184,7 +167,7 @@ pub(super) fn resolve_broker(
     raw_model: Option<&str>,
     search_rps: Option<f64>,
     redactor: &mut Redactor,
-    runtime: &SharedRuntime,
+    pool: &BrokerPool,
     default: Option<tokio::sync::MutexGuard<'_, Option<Arc<Broker>>>>,
     cancel: Option<&RunCancel>,
 ) -> Result<BrokerResolution, Error> {
@@ -198,7 +181,7 @@ pub(super) fn resolve_broker(
     }
 
     let current = default.as_deref().and_then(Option::as_ref);
-    let broker = prepare_broker(options, raw_model, redactor, runtime, current)?;
+    let broker = prepare_broker(options, raw_model, redactor, pool, current)?;
     // API paths can contain secrets. Trace only the validated HTTP(S) origin.
     let model_origin = broker
         .routes()
@@ -227,11 +210,11 @@ pub(super) fn prepare_broker(
     options: &ModelOptions,
     raw_model: Option<&str>,
     redactor: &mut Redactor,
-    runtime: &SharedRuntime,
+    pool: &BrokerPool,
     current: Option<&Arc<Broker>>,
 ) -> Result<Arc<Broker>, Error> {
     let config = direct_config(options, raw_model, &options.role_models, Resolution::Live)?;
-    let broker = runtime.pool.prepare(config, current)?;
+    let broker = pool.prepare(config, current)?;
     for (_, _, endpoint) in broker.routes() {
         if let Some(key) = endpoint.key() {
             redactor.add_secret(key.expose_secret());
@@ -625,14 +608,14 @@ mod tests {
             role_models: BTreeMap::from([("fast".into(), "openai/fast".into())]),
             ..Default::default()
         };
-        let runtime = SharedRuntime::new();
+        let pool = BrokerPool::default();
         let mut redactor = Redactor::default();
         let fresh = resolve_broker(
             &options,
             Some("OPENAI/team/model"),
             None,
             &mut redactor,
-            &runtime,
+            &pool,
             None,
             None,
         )
@@ -642,7 +625,7 @@ mod tests {
             &options,
             Some("openai/team/model"),
             &mut redactor,
-            &runtime,
+            &pool,
             None,
         )
         .unwrap();
@@ -677,7 +660,8 @@ mod tests {
 
     #[tokio::test]
     async fn optional_routes_can_fail_but_search_must_succeed_before_publication() {
-        let runtime = SharedRuntime::new();
+        let pool = BrokerPool::default();
+        let default_broker = tokio::sync::Mutex::new(None);
         let mut options = ModelOptions {
             endpoints: runvil_keys::KeyStore::in_memory()
                 .resolver()
@@ -701,29 +685,29 @@ mod tests {
             None,
             None,
             &mut redactor,
-            &runtime,
-            Some(runtime.default_broker.lock().await),
+            &pool,
+            Some(default_broker.lock().await),
             None,
         )
         .err()
         .unwrap();
         assert_eq!(error.facts[&ErrorFact::Reason], "brave_auth");
-        assert!(runtime.default_broker.try_lock().unwrap().is_none());
+        assert!(default_broker.try_lock().unwrap().is_none());
         options.brave_key = None;
         let resolved = resolve_broker(
             &options,
             None,
             None,
             &mut redactor,
-            &runtime,
-            Some(runtime.default_broker.lock().await),
+            &pool,
+            Some(default_broker.lock().await),
             None,
         )
         .unwrap();
         let roles = resolved.broker.model_selection().role_models;
         assert_eq!(roles.len(), 1);
         assert_eq!(roles[&ModelRole::Default].server(), "unsloth");
-        assert!(runtime.default_broker.try_lock().unwrap().is_some());
+        assert!(default_broker.try_lock().unwrap().is_some());
     }
 
     #[test]
@@ -738,15 +722,9 @@ mod tests {
                 .endpoints,
             ..Default::default()
         };
-        let runtime = SharedRuntime::new();
+        let pool = BrokerPool::default();
         let live = |options: &ModelOptions, slug: &str| {
-            prepare_broker(
-                options,
-                Some(slug),
-                &mut Redactor::default(),
-                &runtime,
-                None,
-            )
+            prepare_broker(options, Some(slug), &mut Redactor::default(), &pool, None)
         };
         let local = |options: &ModelOptions, slug: &str| {
             local_models(options, Some(slug), &options.role_models)

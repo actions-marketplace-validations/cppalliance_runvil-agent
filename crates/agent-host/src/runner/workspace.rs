@@ -1,12 +1,13 @@
 //! Application installation and immutable workspace views.
 use super::{
     AgentPromptFinder, Approved, DiscoveredPlugins, Host, ModelOptions, PluginOptions,
-    PluginSearchConfig, PromptDiscovery, Redactor, RunRequest, Selection, SharedRuntime, broker,
-    default_user_plugin_dir, discover_plugins, sys,
+    PluginSearchConfig, PromptDiscovery, Redactor, RunRequest, Selection, SharedRuntime, Startup,
+    broker, default_user_plugin_dir, discover_plugins, sys,
 };
 use runvil::harness::PromptSet;
 use runvil::vfs::{Op, Policy, RealBackend, Verdict, VfsPath, VfsRef, Writability};
-use runvil_types::{BoxFuture, Error, SecretString, ToolId};
+use runvil_keys::KeyStore;
+use runvil_types::{BoxFuture, Error, ErrorCode, ErrorFact, SecretString, ToolId, with_fact};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -58,17 +59,6 @@ impl fmt::Debug for Origin {
             Self::Workspace(_) => "Workspace",
         })
     }
-}
-
-/// Decide once which external services may start for this application.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Startup {
-    /// Start configured connections immediately for a daemon or a new run.
-    Live,
-    /// Check, render help, or play recorded work without loading credentials.
-    Offline,
-    /// Resolve credentials now but wait for live work before contacting MCP servers.
-    Continuation,
 }
 
 pub(super) struct Application {
@@ -153,7 +143,7 @@ fn protect_tasks(dir: &Path, root: &Path) -> Result<(), Error> {
 }
 
 fn configured_servers(
-    credentials: Option<&super::live::CredentialPolicy>,
+    credentials: Option<&super::CredentialPolicy>,
 ) -> Result<ConfiguredMcp, Error> {
     #[derive(Deserialize)]
     struct Config {
@@ -226,7 +216,7 @@ fn install(
     model: ModelOptions,
     plugins: PluginOptions,
     startup: Startup,
-    credentials: Option<&super::live::CredentialPolicy>,
+    credentials: Option<&super::CredentialPolicy>,
 ) -> Result<Application, Error> {
     let live = startup != Startup::Offline;
     let DiscoveredPlugins {
@@ -330,6 +320,62 @@ fn install(
 }
 
 impl SharedRuntime {
+    pub(super) async fn resolve_options(
+        &self,
+        mut options: ModelOptions,
+        mut redactor: Redactor,
+    ) -> Result<ModelOptions, Error> {
+        if options.offline {
+            return Ok(options);
+        }
+        if let Some(app) = self.application.as_deref().filter(|app| app.live) {
+            let mut snapshot = app.model.clone();
+            snapshot.role_models = options.role_models;
+            snapshot.model = options.model;
+            if snapshot.model.is_some() || app.model.model.is_some() {
+                snapshot.stored_role_models.remove("default");
+            }
+            snapshot.add_secrets(&mut redactor);
+            return Ok(snapshot);
+        }
+        let Some(policy) = self.credentials.clone() else {
+            options.capture_brave_env(broker::non_empty_env);
+            return Ok(options);
+        };
+        tokio::task::spawn_blocking(move || {
+            let store = if policy.no_keyring {
+                KeyStore::in_memory()
+            } else if let Some(dir) = policy.vault {
+                KeyStore::open_vault_only(dir)
+            } else {
+                KeyStore::open_default()
+            };
+            options
+                .resolve_credentials(&store, policy.no_keyring)
+                .map_err(|err| {
+                    if err
+                        .facts
+                        .get(&ErrorFact::Reason)
+                        .and_then(serde_json::Value::as_str)
+                        == Some("brave_base_url")
+                        || err
+                            .facts
+                            .get(&ErrorFact::Reason)
+                            .and_then(serde_json::Value::as_str)
+                            == Some("brave_auth")
+                    {
+                        err
+                    } else {
+                        with_fact(err, ErrorFact::Reason, "credential_store")
+                    }
+                })?;
+            options.add_secrets(&mut redactor);
+            Ok(options)
+        })
+        .await
+        .map_err(|_| Error::specific(ErrorCode::Internal, "credential lookup task failed"))?
+    }
+
     pub(super) fn search_rate(&self, requested: Option<f64>) -> Result<Option<f64>, Error> {
         if let Some(app) = self.application.as_ref().filter(|app| app.live) {
             // A running Web Plugin shares its limiter across all requests.

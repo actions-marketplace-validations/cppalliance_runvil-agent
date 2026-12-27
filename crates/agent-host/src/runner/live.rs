@@ -10,8 +10,7 @@ use runvil::RunSetup;
 use runvil::harness::{HostResources, LiveServices, RunModels, RunRecorder};
 use runvil::vfs::{AcquireContext, ExecId, RealBackend, Vfs, VfsAccess, VfsError, VfsRef};
 use runvil_journal::Session;
-use runvil_keys::KeyStore;
-use runvil_types::{BoxFuture, Error, ErrorCode, ErrorFact, InferenceBroker, ToolId, with_fact};
+use runvil_types::{BoxFuture, Error, ErrorFact, InferenceBroker, ToolId, with_fact};
 use tokio::sync::OnceCell;
 
 use self::continuation::Continuation;
@@ -19,21 +18,7 @@ use super::broker::{self, BrokerResolution};
 use super::metadata::conflict;
 use super::{ExecEnv, ModelOptions, Redactor, RunCancel, SharedRuntime};
 
-#[derive(Clone)]
-pub(super) struct CredentialPolicy {
-    pub(super) no_keyring: bool,
-    pub(super) vault: Option<PathBuf>,
-}
-
 impl SharedRuntime {
-    /// Select the credential store before [`Self::start`]. A started application
-    /// retains its snapshot for its entire lifetime, including cloned handles.
-    #[must_use]
-    pub fn with_run_credentials(mut self, no_keyring: bool, vault: Option<PathBuf>) -> Self {
-        self.credentials = Some(CredentialPolicy { no_keyring, vault });
-        self
-    }
-
     async fn fresh(
         &self,
         options: &mut ModelOptions,
@@ -60,7 +45,7 @@ impl SharedRuntime {
             };
             *options = read(std::mem::take(options), redactor.clone()).await?;
             broker::resolve_broker(
-                options, raw_model, search_rps, redactor, self, default, cancel,
+                options, raw_model, search_rps, redactor, &self.pool, default, cancel,
             )
         };
         let Some(cancel) = cancel else {
@@ -73,62 +58,6 @@ impl SharedRuntime {
             () = cancel.canceled() => Err(Error::canceled()),
             result = resolve => result,
         }
-    }
-
-    pub(super) async fn resolve_options(
-        &self,
-        mut options: ModelOptions,
-        mut redactor: Redactor,
-    ) -> Result<ModelOptions, Error> {
-        if options.offline {
-            return Ok(options);
-        }
-        if let Some(app) = self.application.as_deref().filter(|app| app.live) {
-            let mut snapshot = app.model.clone();
-            snapshot.role_models = options.role_models;
-            snapshot.model = options.model;
-            if snapshot.model.is_some() || app.model.model.is_some() {
-                snapshot.stored_role_models.remove("default");
-            }
-            snapshot.add_secrets(&mut redactor);
-            return Ok(snapshot);
-        }
-        let Some(policy) = self.credentials.clone() else {
-            options.capture_brave_env(broker::non_empty_env);
-            return Ok(options);
-        };
-        tokio::task::spawn_blocking(move || {
-            let store = if policy.no_keyring {
-                KeyStore::in_memory()
-            } else if let Some(dir) = policy.vault {
-                KeyStore::open_vault_only(dir)
-            } else {
-                KeyStore::open_default()
-            };
-            options
-                .resolve_credentials(&store, policy.no_keyring)
-                .map_err(|err| {
-                    if err
-                        .facts
-                        .get(&ErrorFact::Reason)
-                        .and_then(serde_json::Value::as_str)
-                        == Some("brave_base_url")
-                        || err
-                            .facts
-                            .get(&ErrorFact::Reason)
-                            .and_then(serde_json::Value::as_str)
-                            == Some("brave_auth")
-                    {
-                        err
-                    } else {
-                        with_fact(err, ErrorFact::Reason, "credential_store")
-                    }
-                })?;
-            options.add_secrets(&mut redactor);
-            Ok(options)
-        })
-        .await
-        .map_err(|_| Error::specific(ErrorCode::Internal, "credential lookup task failed"))?
     }
 }
 
@@ -316,7 +245,7 @@ impl LiveServices for Services {
                 self.credentials().await?,
                 self.raw_model.as_deref(),
                 &mut self.redactor.clone(),
-                &self.runtime,
+                &self.runtime.pool,
                 None,
             )?;
             Ok(broker)
@@ -411,7 +340,8 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
 
-    use runvil_types::{ModelId, ModelRole};
+    use runvil_keys::KeyStore;
+    use runvil_types::{ErrorCode, ModelId, ModelRole};
     use serde_json::json;
     use tempfile::TempDir;
 
