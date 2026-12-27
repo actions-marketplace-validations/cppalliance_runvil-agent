@@ -126,14 +126,26 @@ pub async fn install_service(config: &ServiceConfig) -> Result<ServiceStatus, Se
 /// command fails unexpectedly, or [`ServiceError::Io`] /
 /// [`ServiceError::Timeout`] if stopping or cleanup fails.
 pub async fn uninstall_service(dir: &Path) -> Result<bool, ServiceError> {
-    if ServicePlatform::from_os(std::env::consts::OS).is_none() {
-        return Err(ServiceError::UnsupportedPlatform(
-            std::env::consts::OS.to_owned(),
-        ));
-    }
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     {
-        uninstall_platform_service(dir).await
+        #[cfg(target_os = "windows")]
+        let definition = dir.join(WINDOWS_TASK_FILE);
+        #[cfg(target_os = "macos")]
+        let definition = macos_plist_path()?;
+        #[cfg(target_os = "linux")]
+        let definition = linux_unit_path()?;
+
+        let stopped = crate::lifecycle::stop_daemon(dir).await?;
+        // Windows stores the task independently of its XML file.
+        #[cfg(not(target_os = "windows"))]
+        if !definition.try_exists()? {
+            return Ok(stopped);
+        }
+        let unregistered = uninstall_platform_service().await?;
+        let removed = remove_file_if_present(&definition)?;
+        #[cfg(target_os = "linux")]
+        run_checked_command("systemctl", &["--user", "daemon-reload"]).await?;
+        Ok(stopped || unregistered || removed)
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
@@ -141,6 +153,14 @@ pub async fn uninstall_service(dir: &Path) -> Result<bool, ServiceError> {
         Err(ServiceError::UnsupportedPlatform(
             std::env::consts::OS.to_owned(),
         ))
+    }
+}
+
+fn remove_file_if_present(path: &Path) -> Result<bool, ServiceError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(ServiceError::Io(err)),
     }
 }
 
@@ -486,25 +506,14 @@ async fn install_platform_service(
 }
 
 #[cfg(target_os = "windows")]
-async fn uninstall_platform_service(dir: &Path) -> Result<bool, ServiceError> {
-    let stopped = crate::lifecycle::stop_daemon(dir).await?;
-    let mut removed = false;
-
+async fn uninstall_platform_service() -> Result<bool, ServiceError> {
     // A named query returns an error both for an absent task and a failed query.
     let query = run_checked_command("schtasks", &["/Query", "/FO", "CSV", "/NH"]).await?;
-    if has_windows_task(&query.stdout) {
-        run_checked_command("schtasks", &["/Delete", "/TN", WINDOWS_TASK_NAME, "/F"]).await?;
-        removed = true;
+    if !has_windows_task(&query.stdout) {
+        return Ok(false);
     }
-
-    let xml_path = dir.join(WINDOWS_TASK_FILE);
-    match std::fs::remove_file(&xml_path) {
-        Ok(()) => removed = true,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(ServiceError::Io(err)),
-    }
-
-    Ok(stopped || removed)
+    run_checked_command("schtasks", &["/Delete", "/TN", WINDOWS_TASK_NAME, "/F"]).await?;
+    Ok(true)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -548,21 +557,10 @@ async fn install_platform_service(
 }
 
 #[cfg(target_os = "macos")]
-async fn uninstall_platform_service(dir: &Path) -> Result<bool, ServiceError> {
-    let plist_path = macos_plist_path()?;
-    let stopped = crate::lifecycle::stop_daemon(dir).await?;
-    if !plist_path.try_exists()? {
-        return Ok(stopped);
-    }
-
+async fn uninstall_platform_service() -> Result<bool, ServiceError> {
     let uid = current_unix_uid().await?;
     let target = format!("gui/{uid}/{MACOS_SERVICE_LABEL}");
     run_checked_command("launchctl", &["bootout", &target]).await?;
-    match std::fs::remove_file(&plist_path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(ServiceError::Io(err)),
-    }
     Ok(true)
 }
 
@@ -619,24 +617,12 @@ async fn install_platform_service(
 }
 
 #[cfg(target_os = "linux")]
-async fn uninstall_platform_service(dir: &Path) -> Result<bool, ServiceError> {
-    let unit_path = linux_unit_path()?;
-    let stopped = crate::lifecycle::stop_daemon(dir).await?;
-    if !unit_path.try_exists()? {
-        return Ok(stopped);
-    }
-
+async fn uninstall_platform_service() -> Result<bool, ServiceError> {
     run_checked_command(
         "systemctl",
         &["--user", "disable", "--now", LINUX_UNIT_NAME],
     )
     .await?;
-    match std::fs::remove_file(&unit_path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(ServiceError::Io(err)),
-    }
-    run_checked_command("systemctl", &["--user", "daemon-reload"]).await?;
     Ok(true)
 }
 
@@ -854,6 +840,19 @@ mod tests {
     }
 
     #[test]
+    fn definition_cleanup_distinguishes_removal_absence_and_io_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("definition");
+        std::fs::write(&path, "fixture").expect("write");
+        assert!(remove_file_if_present(&path).expect("removed"));
+        assert!(!remove_file_if_present(&path).expect("absent"));
+        assert!(matches!(
+            remove_file_if_present(dir.path()),
+            Err(ServiceError::Io(_))
+        ));
+    }
+
+    #[test]
     fn windows_task_query_matches_only_the_root_task() {
         assert!(has_windows_task(
             b"\"\\RunvilAgentServe\",\"N/A\",\"Ready\"\r\n"
@@ -873,7 +872,7 @@ mod tests {
             for with_home in [false, true] {
                 let mut cmd = std::process::Command::new(std::env::current_exe().expect("exe"));
                 cmd.arg("unix_uninstall_checks_home_and_preserves_failed_definitions")
-                    .env(CHILD, "1")
+                    .env(CHILD, dir.path())
                     .env("PATH", dir.path())
                     .env_remove("HOME");
                 if with_home {
@@ -883,6 +882,7 @@ mod tests {
             }
             return;
         }
+        assert_eq!(std::env::var_os("PATH"), std::env::var_os(CHILD));
         if std::env::var_os("HOME").is_none() {
             assert!(matches!(
                 uninstall_service(dir.path()).await,
@@ -890,6 +890,7 @@ mod tests {
             ));
             return;
         }
+        assert_eq!(std::env::var_os("HOME"), std::env::var_os(CHILD));
         assert!(!uninstall_service(dir.path()).await.expect("absent"));
         #[cfg(target_os = "linux")]
         let path = linux_unit_path().expect("unit");
