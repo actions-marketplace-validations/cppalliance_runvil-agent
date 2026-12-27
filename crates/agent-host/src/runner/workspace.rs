@@ -557,7 +557,8 @@ impl Workspace {
                 .canonicalize()
                 .map_err(|_| error("invalid workdir"))?;
             for prefix in files.read.iter().chain(&files.write) {
-                let path = root.join(prefix);
+                let mut path = root.clone();
+                path.extend(prefix.split('/'));
                 let real = path
                     .canonicalize()
                     .map_err(|_| error(format!("missing workdir grant directory {prefix}")))?;
@@ -589,7 +590,7 @@ struct Manifest {
     models: BTreeMap<String, String>,
     plugins: Option<Plugins>,
     mcp: Option<Servers>,
-    files: Option<FileGrants>,
+    files: Option<RawFileGrants>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -601,15 +602,58 @@ struct Plugins {
 struct Servers {
     servers: Vec<String>,
 }
-/// File permissions applied to a run inside its own workdir or memory filesystem.
-#[derive(Clone, Default, Debug, Deserialize, Serialize)]
+#[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct FileGrants {
-    /// Read-only virtual directory prefixes relative to the project root.
-    pub read: Vec<String>,
-    /// Read-write virtual directory prefixes relative to the project root.
-    pub write: Vec<String>,
+struct RawFileGrants {
+    read: Vec<String>,
+    write: Vec<String>,
 }
+
+/// File permissions applied to a run inside its own workdir or memory filesystem.
+#[derive(Clone, Default, Debug, Serialize)]
+pub struct FileGrants {
+    read: Vec<String>,
+    write: Vec<String>,
+}
+
+impl FileGrants {
+    /// Grant access to relative directories separated by `/`. A write grant
+    /// includes read access. Empty lists deny all access.
+    ///
+    /// # Errors
+    /// Rejects duplicates within a list, empty names, absolute paths,
+    /// traversal and ambiguous directory components.
+    pub fn new(read: Vec<String>, write: Vec<String>) -> Result<Self, Error> {
+        let mut read = sorted(read)?;
+        let write = sorted(write)?;
+        for name in read.iter().chain(&write) {
+            if name.contains(['\\', ':', '\0'])
+                || name.split('/').any(|part| {
+                    part.is_empty() || part == "." || part == ".." || part.ends_with([' ', '.'])
+                })
+            {
+                return Err(error(
+                    "file grants require relative directory names without traversal",
+                ));
+            }
+        }
+        read.retain(|path| !write.contains(path));
+        Ok(Self { read, write })
+    }
+
+    /// Read-only virtual directory prefixes relative to the project root.
+    #[must_use]
+    pub fn read(&self) -> &[String] {
+        &self.read
+    }
+
+    /// Read-write virtual directory prefixes relative to the project root.
+    #[must_use]
+    pub fn write(&self) -> &[String] {
+        &self.write
+    }
+}
+
 impl Policy for FileGrants {
     fn check(&self, op: Op, path: &VfsPath) -> Verdict {
         let path = Path::new(path.as_str().trim_start_matches('/'));
@@ -635,7 +679,7 @@ fn sorted(mut list: Vec<String>) -> Result<Vec<String>, Error> {
 }
 
 fn manifest(text: Option<&String>) -> Result<Manifest, Error> {
-    let mut config: Manifest = toml::from_str(text.map_or("", String::as_str)).map_err(|e| {
+    let config: Manifest = toml::from_str(text.map_or("", String::as_str)).map_err(|e| {
         error(format!(
             "invalid runvil.toml at byte {}",
             e.span().map_or(0, |s| s.start)
@@ -646,23 +690,6 @@ fn manifest(text: Option<&String>) -> Result<Manifest, Error> {
         if role != &role.trim().to_lowercase() || broker::direct_parts(value).is_none() {
             return Err(error(format!("expected endpoint/model for {role}")));
         }
-    }
-    if let Some(files) = &mut config.files {
-        for list in [&mut files.read, &mut files.write] {
-            *list = sorted(std::mem::take(list))?;
-            for name in list.iter() {
-                if name.contains(['\\', ':', '\0'])
-                    || name.split('/').any(|part| {
-                        part.is_empty() || part == "." || part == ".." || part.ends_with([' ', '.'])
-                    })
-                {
-                    return Err(error(
-                        "file grants require relative directory names without traversal",
-                    ));
-                }
-            }
-        }
-        files.read.retain(|path| !files.write.contains(path));
     }
     Ok(config)
 }
@@ -716,6 +743,10 @@ fn open(app: &Arc<Application>, dir: &Path) -> Result<Workspace, Error> {
     let mut files = read_files(dir)?;
     let toml = files.remove("runvil.toml");
     let config = manifest(toml.as_ref())?;
+    let grants = config
+        .files
+        .map(|raw| FileGrants::new(raw.read, raw.write))
+        .transpose()?;
     let prompts: Vec<_> = files.keys().cloned().collect();
     let first = prompts
         .first()
@@ -771,7 +802,7 @@ fn open(app: &Arc<Application>, dir: &Path) -> Result<Workspace, Error> {
         plugins,
         packs: super::collect_pack_fqns(&host),
         mcp: Servers { servers },
-        files: config.files,
+        files: grants,
     };
     Ok(Workspace(Arc::new(Opened {
         explicit_servers,
@@ -873,5 +904,92 @@ impl runvil::harness::LiveServices for Offline {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RunOutcome;
+
+    #[test]
+    fn grants_validate_both_lists_and_normalize_write_access() {
+        for name in [
+            "",
+            "/docs",
+            "../src",
+            "src//public",
+            "src\\private",
+            "C:src",
+            "src/.",
+        ] {
+            assert!(FileGrants::new(vec![name.into()], vec![]).is_err());
+            assert!(FileGrants::new(vec![], vec![name.into()]).is_err());
+        }
+        assert!(FileGrants::new(vec!["src".into(), "src".into()], vec![]).is_err());
+        let grants = FileGrants::new(vec!["src".into(), "out".into()], vec!["out".into()]).unwrap();
+        assert_eq!(grants.read(), ["src"]);
+        assert_eq!(grants.write(), ["out"]);
+    }
+
+    #[tokio::test]
+    async fn nested_grants_read_only_the_selected_subdirectory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let project = root.join("project");
+        fs::create_dir_all(project.join("src/public")).unwrap();
+        fs::write(project.join("src/public/note.txt"), "allowed").unwrap();
+        fs::write(project.join("src/other.txt"), "outside").unwrap();
+        for (name, path) in [
+            ("read.md", "/src/public/note.txt"),
+            ("deny.md", "/src/other.txt"),
+        ] {
+            fs::write(root.join(name), format!(
+                "---\nrunvil: 0\nname: test\ndescription: Test\nuses: [std]\n---\n\n## Run\n\n```lua\nreturn tools.call('std/read', {{path='{path}'}})\n```\n"
+            )).unwrap();
+        }
+        let runtime = SharedRuntime::new()
+            .start(
+                PluginOptions {
+                    no_user: true,
+                    no_system: true,
+                    ..Default::default()
+                },
+                ModelOptions::default(),
+                Startup::Offline,
+            )
+            .await
+            .unwrap();
+        let config = root.join("runvil.toml");
+        fs::write(&config, "[files]\nread = ['']").unwrap();
+        let err = runtime.open_workspace(root).await.unwrap_err();
+        assert!(
+            err.message
+                .contains("file grants require relative directory names without traversal")
+        );
+        fs::write(
+            config,
+            "[plugins]\nenable = ['std']\n[files]\nread = ['src/public']",
+        )
+        .unwrap();
+        let workspace = runtime.open_workspace(root).await.unwrap();
+        let request = |name: &str| {
+            let mut req = workspace.prompt(name);
+            req.model.offline = true;
+            req.workdir = Some(project.clone());
+            req
+        };
+        let result = runtime.execute(request("read.md")).await.unwrap();
+        assert!(
+            matches!(result, RunOutcome::Completed { output: Some(text), .. } if text == "allowed")
+        );
+        let failure = runtime.execute(request("deny.md")).await.unwrap_err();
+        assert!(
+            failure
+                .error()
+                .unwrap()
+                .message
+                .contains("outside workspace file grants")
+        );
     }
 }
