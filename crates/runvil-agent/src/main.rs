@@ -213,8 +213,7 @@ async fn run_with_credentials(
         Ok(outcome) => finish_run(Ok(outcome), error_format),
         Err(failure) => {
             if let Some(retry_req) = retry_template
-                && matches!(failure.kind(), HostError::Parse { .. })
-                && auth_cmd::maybe_recover_interactively(&failure, no_keyring, error_format)
+                && auth_cmd::maybe_recover_interactively(failure.kind(), error_format)
                     .await
                     .is_some()
             {

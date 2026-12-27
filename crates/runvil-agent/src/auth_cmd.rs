@@ -10,7 +10,7 @@ use agent_auth::{
     find_provider, login_openrouter_pkce, parse_role, read_secret_line, run_console,
     verify_credential,
 };
-use agent_host::{HostFailure, Redactor};
+use agent_host::{HostError, Redactor};
 use agent_service::{ServiceConfig, cursor_http_mcp_snippet, service_status};
 use runvil_types::{Error, ErrorCode, ErrorFact};
 use serde::Serialize;
@@ -70,43 +70,36 @@ pub(crate) async fn execute_models(
     }
 }
 
-/// Checks if `failure` is a missing or HTTP-rejected direct provider key in an
-/// interactive terminal session and offers to pop open the `runvil auth`
-/// browser console pre-focused on that provider. Returns `Some(provider_id)`
-/// when the user configured a key and the caller should retry once.
+fn missing_setup_key(failure: &HostError) -> Option<&str> {
+    let HostError::Parse { error, .. } = failure else {
+        return None;
+    };
+    if error.facts.get(&ErrorFact::Reason)?.as_str()? != "provider_auth" {
+        return None;
+    }
+    error.facts.get(&ErrorFact::Name)?.as_str()
+}
+
+/// Offer the console for a missing setup key. A live failure can follow writes.
 pub(crate) async fn maybe_recover_interactively(
-    failure: &HostFailure,
-    no_keyring: bool,
+    failure: &HostError,
     error_format: ErrorFormat,
 ) -> Option<String> {
-    if no_keyring
-        || error_format != ErrorFormat::Text
+    let key_env = missing_setup_key(failure)?;
+    if error_format != ErrorFormat::Text
         || !io::stdin().is_terminal()
         || !io::stderr().is_terminal()
     {
         return None;
     }
-    let err = failure.error()?;
-    let reason = err.facts.get(&ErrorFact::Reason).and_then(Value::as_str)?;
-    if !matches!(reason, "provider_auth" | "provider_rejected_key") {
-        return None;
-    }
-    let key_env = err.facts.get(&ErrorFact::Name).and_then(Value::as_str)?;
     let store = CredentialStore::open_default();
     let provider = store.provider(key_env).ok()?;
     let entry = provider.entry().clone();
 
-    if reason == "provider_rejected_key" {
-        eprintln!(
-            "credential rejected: {} ({}) returned HTTP 401/403.",
-            entry.display_name, entry.key_env
-        );
-    } else {
-        eprintln!(
-            "credential missing: {} requires `{}`.",
-            entry.display_name, entry.key_env
-        );
-    }
+    eprintln!(
+        "credential missing: {} requires `{}`.",
+        entry.display_name, entry.key_env
+    );
     eprint!(
         "Open Runvil Credentials Console in your browser to configure {} now? [Y/n] ",
         entry.display_name
@@ -694,9 +687,33 @@ fn run_models_role(args: &ModelsRoleArgs) -> Result<Option<String>, (Diagnostic,
 
 #[cfg(test)]
 mod tests {
-    use runvil_types::Error;
+    use runvil_types::{Error, ErrorCode, ErrorFact};
+    use serde_json::Value;
 
-    use super::{ExitKind, map_auth_error};
+    use super::{ExitKind, HostError, map_auth_error, missing_setup_key};
+
+    #[test]
+    fn only_missing_setup_keys_allow_interactive_retry() {
+        let error = |reason: &str| {
+            let mut err = Error::new(ErrorCode::InvalidValue, "test", "test");
+            err.facts.insert(ErrorFact::Reason, Value::from(reason));
+            err.facts.insert(ErrorFact::Name, Value::from("TEST_KEY"));
+            Box::new(err)
+        };
+        let setup = |reason| HostError::Parse {
+            error: error(reason),
+            notes: vec![],
+            extra_facts: vec![],
+        };
+        assert_eq!(missing_setup_key(&setup("provider_auth")), Some("TEST_KEY"));
+        assert_eq!(missing_setup_key(&setup("provider_rejected_key")), None);
+        let live = HostError::Runtime {
+            error: error("provider_auth"),
+            notes: vec![],
+            extra_facts: vec![],
+        };
+        assert_eq!(missing_setup_key(&live), None);
+    }
 
     #[test]
     fn canceled_login_reports_cancellation() {
