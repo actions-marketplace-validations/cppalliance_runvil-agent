@@ -36,7 +36,7 @@ const FAVICON_ICO: &[u8] = include_bytes!("../assets/favicon.ico");
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon-64.png");
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 32 * 1024;
-const CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_CALLBACK_READERS: usize = 8;
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(15);
 const CSP_HEADER: &str = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'";
@@ -1739,6 +1739,68 @@ mod tests {
             .expect("delete brave");
         assert_eq!(del_res.status().as_u16(), 200);
 
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn console_returns_an_error_redirect_after_exchange_timeout() {
+        use crate::pkce::EXCHANGE_TIMEOUT;
+
+        assert!(super::CONNECTION_TIMEOUT > EXCHANGE_TIMEOUT);
+        assert!(super::CONNECTION_TIMEOUT > crate::verify::VERIFY_TIMEOUT);
+        let (tokens, addr) = super::bind_loopback().await.unwrap();
+        let handle = start_console(
+            CredentialStore::in_memory(),
+            ConsoleOptions {
+                open_browser: false,
+                oauth_authorize_override: Some(format!("http://{addr}/auth")),
+                oauth_token_override: Some(format!("http://{addr}/keys")),
+                ..ConsoleOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let start: Value = client
+            .post(format!(
+                "http://{}/api/oauth/openrouter/start",
+                handle.addr()
+            ))
+            .header("X-Runvil-Token", handle.session_token())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mut callback = callback_url(start["authorize_url"].as_str().unwrap());
+        callback.query_pairs_mut().append_pair("code", "approved");
+        let browser = tokio::spawn(client.get(callback).send());
+        let (mut stalled, _) = tokens.accept().await.unwrap();
+        super::read_http_request(&mut stalled)
+            .await
+            .unwrap()
+            .unwrap();
+        // Advance only after the exchange has begun, with the socket still open.
+        tokio::time::pause();
+        tokio::time::advance(EXCHANGE_TIMEOUT + Duration::from_millis(10)).await;
+        tokio::time::resume();
+        let response = timeout(Duration::from_secs(2), browser)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), 302);
+        assert!(
+            response.headers()["location"]
+                .to_str()
+                .unwrap()
+                .contains("oauth=openrouter_err")
+        );
         handle.shutdown().await.unwrap();
     }
 

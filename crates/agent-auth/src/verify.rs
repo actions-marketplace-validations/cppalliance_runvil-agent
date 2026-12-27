@@ -23,7 +23,7 @@ const MCP_PING_DEADLINE: Duration = Duration::from_secs(10);
 const MCP_CLEANUP_DEADLINE: Duration = Duration::from_secs(2);
 const MAX_PING_BODY_BYTES: usize = 64 * 1024;
 
-const VERIFY_TIMEOUT: Duration = Duration::from_secs(12);
+pub(crate) const VERIFY_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_MODELS_BYTES: NonZeroU64 = {
     let Some(v) = NonZeroU64::new(8 * 1024 * 1024) else {
         panic!("8 MiB cap is non-zero");

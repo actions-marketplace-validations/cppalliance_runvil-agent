@@ -15,7 +15,7 @@ use url::Url;
 
 use crate::random::fill_random;
 
-const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Active single-use PKCE authorization challenge held in memory while the
 /// user approves in the browser.
