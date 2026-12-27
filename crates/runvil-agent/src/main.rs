@@ -102,7 +102,19 @@ async fn dispatch(outcome: ParseOutcome) -> ExitCode {
             }
         }
         ParseOutcome::Auth(args) => {
-            finish_command(args.error_format, auth_cmd::execute_auth(*args).await)
+            let format = args.error_format;
+            match auth_cmd::execute_auth(*args).await {
+                Ok(output) => {
+                    let status = finish_command(format, Ok(output.stdout));
+                    if status == ExitCode::SUCCESS
+                        && let Some(diag) = output.failure
+                    {
+                        return render_error(&diag, format, &Redactor::from_env(None));
+                    }
+                    status
+                }
+                Err(diag) => render_error(&diag, format, &Redactor::from_env(None)),
+            }
         }
         ParseOutcome::Models(args) => {
             finish_command(args.error_format, auth_cmd::execute_models(*args).await)

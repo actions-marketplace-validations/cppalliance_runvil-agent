@@ -181,6 +181,55 @@ fn shared_store_errors_preserve_cli_diagnostics_and_redaction() {
 }
 
 #[test]
+fn failed_verification_keeps_reports_on_stdout_and_exits_three() {
+    let temp = TempDir::new().unwrap();
+    let key = "synthetic-gemini-probe-key";
+    for (status, expected) in [
+        ("401 Unauthorized", "invalid_credentials"),
+        ("503 Service Unavailable", "unreachable"),
+    ] {
+        let server = MockHttpServer::start(move |mut stream| {
+            if read_http_request(&mut stream).is_some() {
+                let response =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        for json in [false, true] {
+            let mut command = isolated_bin(temp.path());
+            command.args(["auth", "test", "gemini"]);
+            if json {
+                command.arg("--json");
+            }
+            let output = command
+                .args(["--error-format", "json"])
+                .env(
+                    "GEMINI_BASE_URL",
+                    format!("http://{}/v1beta", server.addr()),
+                )
+                .env("GEMINI_API_KEY", key)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(3));
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(!stdout.contains(key) && !stderr.contains(key));
+            let diagnostic: Value = serde_json::from_str(&stderr).unwrap();
+            assert_eq!(diagnostic["code"], "provider.auth_failed");
+            if json {
+                let rows: Vec<Value> = serde_json::from_str(&stdout).unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["id"], "gemini");
+                assert_eq!(rows[0]["outcome"]["status"], expected);
+            } else {
+                assert!(stdout.contains("[FAIL]") && stdout.contains("GEMINI_API_KEY"));
+            }
+        }
+        server.stop();
+    }
+}
+
+#[test]
 fn auth_set_status_test_and_remove_round_trip_with_masked_hints() {
     let temp = TempDir::new().unwrap();
     let creds_dir = temp.path().join("creds");

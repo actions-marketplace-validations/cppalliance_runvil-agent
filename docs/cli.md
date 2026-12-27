@@ -127,6 +127,8 @@ When changing a server and key together, supply both in one save. Agent validate
 
 For `auth`, `models` and `service`, put `--error-format json` before or after the subcommand. Put console options `--focus` and `--no-open` after `auth ui` or use them with `auth` alone.
 
+`runvil auth test` writes verification rows to stdout, as a JSON array with `--json`. If any probe reports invalid credentials or an unreachable provider, the command keeps the rows on stdout, writes `provider.auth_failed` to stderr and exits with code 3. Use `--error-format json` for a separate JSON diagnostic.
+
 ### Hugging Face Hub
 
 Use `runvil auth --focus hf` to open Hugging Face Hub under **Search & Downloads**. Public assets can be downloaded anonymously. Save an optional read token with `runvil auth set hf` or use `HF_TOKEN`. The Hub supplies assets and does not appear in model discovery.

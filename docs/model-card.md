@@ -34,6 +34,8 @@ To validate only, use `runvil hello.md --check` or `runvil_check({"prompt":"hell
 
 List model bindings with `runvil models --json role`. Clear one with `runvil models role fast --clear`. For `auth`, `models` and `service`, `--error-format json` works before or after the subcommand.
 
+`runvil auth test --json` keeps probe results on stdout even when verification fails. A failed probe adds a diagnostic on stderr and exits with code 3.
+
 Try `runvil doc replay` or `runvil_doc({"topics":["replay"]})` to pause and edit this example. To inspect a pause before cleanup, pass `run.paused_at_seq` from inspection JSON to `--at`, or `pause_seq` from the job to `at`.
 
 Use `runvil step 1` for one section or `runvil step 1 --effect` for one effect. For a named stop use `runvil continue 1 --stop-before Greet`.

@@ -37,8 +37,14 @@ struct TestRow {
     outcome: VerifyOutcome,
 }
 
-pub(crate) async fn execute_auth(args: AuthArgs) -> Result<Option<String>, Diagnostic> {
-    match args.action {
+/// A completed verification can have both a report and a failing exit status.
+pub(crate) struct AuthOutput {
+    pub(crate) stdout: Option<String>,
+    pub(crate) failure: Option<Diagnostic>,
+}
+
+pub(crate) async fn execute_auth(args: AuthArgs) -> Result<AuthOutput, Diagnostic> {
+    let stdout = match args.action {
         None => {
             let ui = AuthUiArgs {
                 focus: args.focus,
@@ -50,10 +56,14 @@ pub(crate) async fn execute_auth(args: AuthArgs) -> Result<Option<String>, Diagn
         Some(AuthSubcommand::Status(status)) => run_status(&status),
         Some(AuthSubcommand::Set(set)) => run_set(set).await.map(|()| None),
         Some(AuthSubcommand::Remove(rm)) => run_remove(&rm).map(|()| None),
-        Some(AuthSubcommand::Test(test)) => run_test(test).await,
+        Some(AuthSubcommand::Test(test)) => return run_test(test).await,
         Some(AuthSubcommand::Login(login)) => run_login(login).await.map(|()| None),
         Some(AuthSubcommand::AddEndpoint(add)) => run_add_endpoint(&add).map(|()| None),
-    }
+    }?;
+    Ok(AuthOutput {
+        stdout,
+        failure: None,
+    })
 }
 
 pub(crate) async fn execute_models(args: ModelsArgs) -> Result<Option<String>, Diagnostic> {
@@ -347,7 +357,7 @@ fn render_test_rows(rows: &[TestRow], as_json: bool) -> String {
     out
 }
 
-async fn run_test(args: AuthTestArgs) -> Result<Option<String>, Diagnostic> {
+async fn run_test(args: AuthTestArgs) -> Result<AuthOutput, Diagnostic> {
     let store = CredentialStore::open_default();
     let targets: Vec<Provider> = if let Some(query) = args.provider.as_deref() {
         let provider = store.provider(query).map_err(map_auth_error)?;
@@ -357,7 +367,6 @@ async fn run_test(args: AuthTestArgs) -> Result<Option<String>, Diagnostic> {
     };
 
     let mut rows = Vec::new();
-    let mut any_invalid = false;
     for provider in &targets {
         let entry = provider.entry();
         let resolved = match provider.resolve() {
@@ -366,7 +375,6 @@ async fn run_test(args: AuthTestArgs) -> Result<Option<String>, Diagnostic> {
                 if args.provider.is_some() {
                     return Err(map_auth_error(err));
                 }
-                any_invalid = true;
                 rows.push(TestRow {
                     id: entry.id.clone(),
                     display_name: entry.display_name.clone(),
@@ -400,9 +408,6 @@ async fn run_test(args: AuthTestArgs) -> Result<Option<String>, Diagnostic> {
         let outcome = verify_credential(entry, secret.expose_secret(), resolved.base_url.url())
             .await
             .map_err(map_auth_error)?;
-        if !outcome.is_valid() {
-            any_invalid = true;
-        }
         rows.push(TestRow {
             id: entry.id.clone(),
             display_name: entry.display_name.clone(),
@@ -412,19 +417,19 @@ async fn run_test(args: AuthTestArgs) -> Result<Option<String>, Diagnostic> {
         });
     }
 
-    let rendered = render_test_rows(&rows, args.json);
-
-    if any_invalid && !args.json {
-        eprint!("{rendered}");
-        return Err(Diagnostic::new(
+    let failure = rows.iter().any(|row| !row.outcome.is_valid()).then(|| {
+        Diagnostic::new(
             ExitKind::Provider,
             "provider.auth_failed",
             "one or more configured API keys failed verification",
             "The provider credentials could not be verified.",
-            "Run `runvil auth` to replace rejected credentials.",
-        ));
-    }
-    Ok(Some(rendered))
+            "Check provider availability or run `runvil auth` to replace rejected credentials.",
+        )
+    });
+    Ok(AuthOutput {
+        stdout: Some(render_test_rows(&rows, args.json)),
+        failure,
+    })
 }
 
 async fn run_login(args: AuthLoginArgs) -> Result<(), Diagnostic> {
