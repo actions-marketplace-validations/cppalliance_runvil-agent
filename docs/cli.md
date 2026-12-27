@@ -87,7 +87,7 @@ Built-in direct provider prefixes (from `providers.toml` in `runvil-keys`):
 | `runpod/<endpoint_id>/<model>` (or `runpod/<model>` with saved Base URL) | `RUNPOD_API_KEY` |
 | `<custom-id>/<model>` | `RUNVIL_CUSTOM_<ID>_API_KEY` |
 
-`runvil models [--provider <ID>] [--json]` queries configured providers. `runvil models role [--json]` lists stored bindings. Use `runvil models role fast gemini/gemini-2.5-flash` to save one. Replace the ID with `--clear` to inherit `default`, as unbound `strong`, `fast`, `small` and `creative` do.
+`runvil models [--provider <ID>] [--json]` queries configured providers. Only discovery accepts `--provider`. `runvil models role --json` and `runvil models --json role` both list stored bindings. Use `runvil models role fast gemini/gemini-2.5-flash` to save one. Use `runvil models role fast --clear` to inherit `default`. Clearing requires a role name.
 
 ### Reasoning and token limits
 
@@ -122,6 +122,8 @@ When changing a server and key together, supply both in one save. Agent validate
 | `auth remove PROVIDER` | Remove key and any custom endpoint. |
 | `auth test [PROVIDER] [--json]` | Probe model, search or Hub credentials. |
 | `auth login openrouter [--no-open]` | Save an OAuth PKCE key. Ctrl+C exits `4`. |
+
+For `auth`, `models` and `service`, put `--error-format json` before or after the subcommand. Put console options `--focus` and `--no-open` after `auth ui` or use them with `auth` alone.
 
 ### Hugging Face Hub
 

@@ -192,10 +192,11 @@ pub(crate) struct ModelsArgs {
         help = "Filter model discovery to a single configured provider (`anthropic`, `unsloth`, etc.)"
     )]
     pub(crate) provider: Option<String>,
-    #[arg(long, help = "Emit JSON output")]
+    #[arg(long, global = true, help = "Emit JSON output")]
     pub(crate) json: bool,
     #[arg(
         long = "error-format",
+        global = true,
         value_enum,
         default_value_t = ErrorFormat::Text,
         value_name = "FMT",
@@ -227,17 +228,11 @@ pub(crate) struct ModelsRoleArgs {
         help = "Model slug (`<provider>/<model>`) to bind to ROLE"
     )]
     pub(crate) model: Option<String>,
-    #[arg(long, help = "Clear ROLE so it inherits `default`")]
+    #[arg(long, requires = "role", help = "Clear ROLE so it inherits `default`")]
     pub(crate) clear: bool,
-    #[arg(long, help = "Emit JSON role map")]
+    #[arg(from_global)]
     pub(crate) json: bool,
-    #[arg(
-        long = "error-format",
-        value_enum,
-        default_value_t = ErrorFormat::Text,
-        value_name = "FMT",
-        help = "Diagnostic format on stderr: text (default) or json"
-    )]
+    #[arg(from_global)]
     pub(crate) error_format: ErrorFormat,
 }
 
@@ -259,6 +254,7 @@ pub(crate) struct AuthArgs {
     pub(crate) no_open: bool,
     #[arg(
         long = "error-format",
+        global = true,
         value_enum,
         default_value_t = ErrorFormat::Text,
         value_name = "FMT",
@@ -341,13 +337,7 @@ pub(crate) struct AuthAddEndpointArgs {
     pub(crate) dialect: String,
     #[arg(long, help = "Read optional API key from stdin and store in keyring")]
     pub(crate) stdin: bool,
-    #[arg(
-        long = "error-format",
-        value_enum,
-        default_value_t = ErrorFormat::Text,
-        value_name = "FMT",
-        help = "Diagnostic format on stderr: text (default) or json"
-    )]
+    #[arg(from_global)]
     pub(crate) error_format: ErrorFormat,
 }
 
@@ -365,13 +355,7 @@ pub(crate) struct AuthUiArgs {
         help = "Start the console without launching a browser window"
     )]
     pub(crate) no_open: bool,
-    #[arg(
-        long = "error-format",
-        value_enum,
-        default_value_t = ErrorFormat::Text,
-        value_name = "FMT",
-        help = "Diagnostic format on stderr: text (default) or json"
-    )]
+    #[arg(from_global)]
     pub(crate) error_format: ErrorFormat,
 }
 
@@ -379,13 +363,7 @@ pub(crate) struct AuthUiArgs {
 pub(crate) struct AuthStatusArgs {
     #[arg(long, help = "Emit JSON status array")]
     pub(crate) json: bool,
-    #[arg(
-        long = "error-format",
-        value_enum,
-        default_value_t = ErrorFormat::Text,
-        value_name = "FMT",
-        help = "Diagnostic format on stderr: text (default) or json"
-    )]
+    #[arg(from_global)]
     pub(crate) error_format: ErrorFormat,
 }
 
@@ -411,13 +389,7 @@ pub(crate) struct AuthSetArgs {
         help = "Probe the upstream API endpoint to verify the key before saving"
     )]
     pub(crate) verify: bool,
-    #[arg(
-        long = "error-format",
-        value_enum,
-        default_value_t = ErrorFormat::Text,
-        value_name = "FMT",
-        help = "Diagnostic format on stderr: text (default) or json"
-    )]
+    #[arg(from_global)]
     pub(crate) error_format: ErrorFormat,
 }
 
@@ -429,13 +401,7 @@ pub(crate) struct AuthRemoveArgs {
         help = "Provider id or env var name to delete from stored credentials"
     )]
     pub(crate) provider: String,
-    #[arg(
-        long = "error-format",
-        value_enum,
-        default_value_t = ErrorFormat::Text,
-        value_name = "FMT",
-        help = "Diagnostic format on stderr: text (default) or json"
-    )]
+    #[arg(from_global)]
     pub(crate) error_format: ErrorFormat,
 }
 
@@ -449,13 +415,7 @@ pub(crate) struct AuthTestArgs {
     pub(crate) provider: Option<String>,
     #[arg(long, help = "Emit JSON verification report")]
     pub(crate) json: bool,
-    #[arg(
-        long = "error-format",
-        value_enum,
-        default_value_t = ErrorFormat::Text,
-        value_name = "FMT",
-        help = "Diagnostic format on stderr: text (default) or json"
-    )]
+    #[arg(from_global)]
     pub(crate) error_format: ErrorFormat,
 }
 
@@ -473,13 +433,7 @@ pub(crate) struct AuthLoginArgs {
         help = "Print the authorization URL without opening a browser"
     )]
     pub(crate) no_open: bool,
-    #[arg(
-        long = "error-format",
-        value_enum,
-        default_value_t = ErrorFormat::Text,
-        value_name = "FMT",
-        help = "Diagnostic format on stderr: text (default) or json"
-    )]
+    #[arg(from_global)]
     pub(crate) error_format: ErrorFormat,
 }
 
@@ -878,7 +832,10 @@ where
     if raw_args.len() == 1 && raw_args[0] == "--help-model" {
         return Ok(ParseOutcome::HelpModel);
     }
-    let cmd = command();
+    let mut cmd = command();
+    // The format hint also applies when parsing fails. Build first so nested
+    // commands expose inherited options to the argument scanner.
+    cmd.build();
     let (argv, hint_format) = prepare_argv(&cmd, raw_args);
     let mut matches = match cmd.try_get_matches_from(argv) {
         Ok(matches) => matches,
@@ -973,7 +930,26 @@ fn finish_parse(command: RawCommand) -> Result<ParseOutcome, CliError> {
         RawCommand::Runs(runs) => Ok(ParseOutcome::Runs(runs)),
         RawCommand::Inspect(inspect) => Ok(ParseOutcome::Inspect(inspect)),
         RawCommand::Doc(doc) => Ok(ParseOutcome::Doc(doc)),
+        RawCommand::Auth(auth)
+            if auth.action.is_some() && (auth.focus.is_some() || auth.no_open) =>
+        {
+            Err(CliError {
+                message: "cannot use --focus or --no-open before an auth subcommand".into(),
+                fix:
+                    "Put console options after `auth ui`, or use `auth login --no-open` for OAuth."
+                        .into(),
+                error_format: auth.error_format,
+            })
+        }
         RawCommand::Auth(auth) => Ok(ParseOutcome::Auth(auth)),
+        RawCommand::Models(models) if models.action.is_some() && models.provider.is_some() => {
+            Err(CliError {
+                message: "--provider applies only to model discovery".into(),
+                fix: "Use `runvil models --provider ID` or omit --provider for `models role`."
+                    .into(),
+                error_format: models.error_format,
+            })
+        }
         RawCommand::Models(models) => Ok(ParseOutcome::Models(models)),
         RawCommand::Serve(serve) => Ok(ParseOutcome::Serve(serve)),
         RawCommand::Mcp(mcp) => Ok(ParseOutcome::Mcp(mcp)),
@@ -1761,6 +1737,44 @@ fn has_positional_after(cmd: &Command, remaining: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_flags_work_on_either_side_of_subcommands() {
+        let before = parse(["auth", "--error-format", "json", "remove", "x"]).unwrap();
+        assert_eq!(
+            before,
+            parse(["auth", "remove", "x", "--error-format", "json"]).unwrap()
+        );
+        assert!(
+            matches!(before, ParseOutcome::Auth(args) if args.error_format == ErrorFormat::Json)
+        );
+        let roles = parse(["models", "--json", "role"]).unwrap();
+        assert_eq!(roles, parse(["models", "role", "--json"]).unwrap());
+        assert!(matches!(roles, ParseOutcome::Models(args) if args.json));
+
+        for (parent, action) in [
+            ("auth", "status"),
+            ("models", "role"),
+            ("service", "status"),
+        ] {
+            for args in [
+                [parent, "--error-format", "json", action, "--bad-flag"],
+                [parent, action, "--error-format", "json", "--bad-flag"],
+            ] {
+                assert_eq!(parse(args).unwrap_err().error_format, ErrorFormat::Json);
+            }
+        }
+    }
+
+    #[test]
+    fn reject_misplaced_options_and_incomplete_role_clear() {
+        assert!(parse(["auth", "--no-open", "ui"]).is_err());
+        assert!(parse(["auth", "--focus", "gemini", "status"]).is_err());
+        assert!(parse(["models", "--provider", "gemini", "role"]).is_err());
+        assert!(parse(["models", "role", "--clear"]).is_err());
+        assert!(parse(["auth", "ui", "--no-open", "--focus", "gemini"]).is_ok());
+        assert!(parse(["models", "role", "fast", "--clear"]).is_ok());
+    }
 
     #[test]
     fn parses_positional_prompt_and_all_flags() {

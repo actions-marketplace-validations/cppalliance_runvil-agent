@@ -76,43 +76,32 @@ async fn dispatch(outcome: ParseOutcome) -> ExitCode {
         ParseOutcome::Daemon(args) => daemon_cmd::execute(*args).await,
         ParseOutcome::Mcp(args) => {
             let redactor = Redactor::from_env(None);
+            let format = args.error_format;
             match mcp_cmd::execute_mcp(*args).await {
-                Ok(Some(text)) => emit_stdout(&text, ErrorFormat::Text),
+                Ok(Some(text)) => emit_stdout(&text, format),
                 Ok(None) => ExitCode::SUCCESS,
                 Err((diag, fmt)) => render_error(&diag, fmt, &redactor),
             }
         }
         ParseOutcome::Serve(args) => {
             let redactor = Redactor::from_env(None);
+            let format = args.error_format;
             match mcp_cmd::execute_serve(*args).await {
-                Ok(Some(text)) => emit_stdout(&text, ErrorFormat::Text),
+                Ok(Some(text)) => emit_stdout(&text, format),
                 Ok(None) => ExitCode::SUCCESS,
                 Err((diag, fmt)) => render_error(&diag, fmt, &redactor),
             }
         }
         ParseOutcome::Service(args) => {
             let redactor = Redactor::from_env(None);
+            let format = args.error_format;
             match mcp_cmd::execute_service(*args).await {
-                Ok(Some(text)) => emit_stdout(&text, ErrorFormat::Text),
+                Ok(Some(text)) => emit_stdout(&text, format),
                 Ok(None) => ExitCode::SUCCESS,
                 Err((diag, fmt)) => render_error(&diag, fmt, &redactor),
             }
         }
-        ParseOutcome::HelpModel => {
-            let Ok(res) = tokio::task::spawn_blocking(move || {
-                SharedRuntime::new().render_help(&PluginOptions::default(), &[])
-            })
-            .await
-            else {
-                return diagnostics::exit_code(ExitKind::Runtime);
-            };
-            match res {
-                Ok(index) => {
-                    emit_stdout(&format!("{MODEL_WORKFLOW_CARD}{index}"), ErrorFormat::Text)
-                }
-                Err(failure) => finish_run(Err(failure), ErrorFormat::Text),
-            }
-        }
+        ParseOutcome::HelpModel => help_model().await,
         ParseOutcome::Doc(args) => {
             let plugins = args.plugin_options();
             let topics = args.topics;
@@ -131,16 +120,18 @@ async fn dispatch(outcome: ParseOutcome) -> ExitCode {
         }
         ParseOutcome::Auth(args) => {
             let redactor = Redactor::from_env(None);
+            let format = args.error_format;
             match auth_cmd::execute_auth(*args).await {
-                Ok(Some(text)) => emit_stdout(&text, ErrorFormat::Text),
+                Ok(Some(text)) => emit_stdout(&text, format),
                 Ok(None) => ExitCode::SUCCESS,
                 Err((diag, fmt)) => auth_cmd::render_auth_failure(&diag, fmt, &redactor),
             }
         }
         ParseOutcome::Models(args) => {
             let redactor = Redactor::from_env(None);
+            let format = args.error_format;
             match auth_cmd::execute_models(*args).await {
-                Ok(Some(text)) => emit_stdout(&text, ErrorFormat::Text),
+                Ok(Some(text)) => emit_stdout(&text, format),
                 Ok(None) => ExitCode::SUCCESS,
                 Err((diag, fmt)) => auth_cmd::render_auth_failure(&diag, fmt, &redactor),
             }
@@ -164,6 +155,20 @@ async fn dispatch(outcome: ParseOutcome) -> ExitCode {
             no_keyring,
             error_format,
         } => run_with_credentials(*request, no_keyring, error_format).await,
+    }
+}
+
+async fn help_model() -> ExitCode {
+    let Ok(res) = tokio::task::spawn_blocking(move || {
+        SharedRuntime::new().render_help(&PluginOptions::default(), &[])
+    })
+    .await
+    else {
+        return diagnostics::exit_code(ExitKind::Runtime);
+    };
+    match res {
+        Ok(index) => emit_stdout(&format!("{MODEL_WORKFLOW_CARD}{index}"), ErrorFormat::Text),
+        Err(failure) => finish_run(Err(failure), ErrorFormat::Text),
     }
 }
 

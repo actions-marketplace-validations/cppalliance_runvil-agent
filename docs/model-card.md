@@ -32,6 +32,8 @@ Expect **Hello, Ada!** Choose one:
 
 To validate only, use `runvil hello.md --check` or `runvil_check({"prompt":"hello.md"})`. Offline runs execute Lua and can write files.
 
+List model bindings with `runvil models --json role`. Clear one with `runvil models role fast --clear`. For `auth`, `models` and `service`, `--error-format json` works before or after the subcommand.
+
 Try `runvil doc replay` or `runvil_doc({"topics":["replay"]})` to pause and edit this example. To inspect a pause before cleanup, pass `run.paused_at_seq` from inspection JSON to `--at`, or `pause_seq` from the job to `at`.
 
 For syntax request `engine/language`, for a directory `workspaces`, for a lost reply `jobs`.
