@@ -77,6 +77,7 @@ pub(super) struct Application {
     pub(super) host: Arc<Host>,
     servers: Vec<String>,
     mcp_secrets: Vec<SecretString>,
+    task_storage: Option<PathBuf>,
     pub(super) searched_dirs: Vec<PathBuf>,
     pub(super) live: bool,
     rag: super::rag::Settings,
@@ -116,6 +117,39 @@ struct ConfiguredMcp {
     file_servers: serde_json::Map<String, Value>,
     resolved_servers: serde_json::Map<String, Value>,
     secrets: Vec<SecretString>,
+}
+
+// Only the launching application chooses the private store. A prompt, a
+// workspace manifest or an imported server definition cannot redirect it.
+fn task_directory() -> Result<Option<PathBuf>, Error> {
+    let Some(dir) = std::env::var_os("RUNVIL_MCP_TASK_DIR").map(PathBuf::from) else {
+        return Ok(None);
+    };
+    if !dir.is_absolute() || dir.to_str().is_none() {
+        return Err(error("RUNVIL_MCP_TASK_DIR requires an absolute UTF-8 path"));
+    }
+    Ok(Some(dir))
+}
+
+fn protect_tasks(dir: &Path, root: &Path) -> Result<(), Error> {
+    let invalid = || error("cannot resolve MCP task storage and workdir boundaries");
+    let root = root.canonicalize().map_err(|_| invalid())?;
+    let store = match dir.canonicalize() {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => dir
+            .parent()
+            .ok_or_else(invalid)?
+            .canonicalize()
+            .map_err(|_| invalid())?
+            .join(dir.file_name().ok_or_else(invalid)?),
+        Err(_) => return Err(invalid()),
+    };
+    if store.starts_with(&root) || root.starts_with(&store) {
+        return Err(error(
+            "keep RUNVIL_MCP_TASK_DIR outside the workspace and workdir",
+        ));
+    }
+    Ok(())
 }
 
 fn configured_servers(
@@ -213,6 +247,7 @@ fn install(
     let mut document = serde_json::Map::new();
     let mut servers = Vec::new();
     let mut mcp_secrets = Vec::new();
+    let mut task_storage = None;
     if live {
         if startup == Startup::Continuation {
             document.insert("mcpDeferred".into(), Value::Bool(true));
@@ -220,6 +255,12 @@ fn install(
         let configured = configured_servers(credentials)?;
         servers.extend(configured.file_servers.keys().cloned());
         servers.extend(configured.resolved_servers.keys().cloned());
+        if !servers.is_empty() {
+            task_storage = task_directory()?;
+            if let Some(dir) = &task_storage {
+                document.insert("mcpTaskDirectory".into(), json!(dir));
+            }
+        }
         mcp_secrets = configured.secrets;
         document.insert("mcpServers".into(), Value::Object(configured.file_servers));
         if !configured.resolved_servers.is_empty() {
@@ -281,6 +322,7 @@ fn install(
         host,
         servers,
         mcp_secrets,
+        task_storage,
         searched_dirs,
         live,
         rag,
@@ -647,6 +689,17 @@ fn open(app: &Arc<Application>, dir: &Path) -> Result<Workspace, Error> {
     } else if settings.contains_key("mcp") {
         servers.clone_from(&app.servers);
     }
+    if let Some(mcp) = settings.get_mut("mcp")
+        && let Some(store) = &app.task_storage
+    {
+        protect_tasks(store, dir)?;
+        let scope = dir
+            .canonicalize()
+            .ok()
+            .and_then(|path| path.into_os_string().into_string().ok())
+            .ok_or_else(|| error("cannot resolve MCP task workspace identity"))?;
+        mcp["taskScope"] = Value::String(scope);
+    }
     app.rag.apply(&mut settings, false);
     let host = Host::builder(finder.clone())
         .with_plugins(app.approved.set.clone())
@@ -679,6 +732,14 @@ pub(super) async fn resolve(
     request: &mut RunRequest,
     discovery: &mut Option<PromptDiscovery>,
 ) -> Result<(), Error> {
+    if let Some(store) = runtime
+        .application
+        .as_ref()
+        .and_then(|app| app.task_storage.as_deref())
+        && let Some(workdir) = &request.workdir
+    {
+        protect_tasks(store, workdir)?;
+    }
     if let Origin::Directory(path) = &request.origin {
         request.origin = Origin::Workspace(runtime.open_workspace(path).await?);
     }

@@ -1,4 +1,4 @@
-"""Offline Chrome tests. Set RUNVIL_CONSOLE_BIN to a local build for the catalog test."""
+"""Offline Chrome tests. Set RUNVIL_CONSOLE_BIN to test the compiled Agent too."""
 
 import json
 import os
@@ -76,7 +76,10 @@ class ConsoleTest(unittest.TestCase):
                 name = url.split("name=")[1]
                 body = route.request.post_data_json
                 srv = next(s for s in self.mcp_servers if s["name"] == name)
-                srv["spec"] = {k: v for k, v in body.items() if k not in ("headers", "env")}
+                limits = body.get("limits", srv["spec"].get("limits"))
+                srv["spec"] = {k: v for k, v in body.items() if k not in ("headers", "env", "limits")}
+                if limits:
+                    srv["spec"]["limits"] = limits
                 if body["transport"] == "remote":
                     srv["spec"]["header_keys"] = [h["key"] for h in body.get("headers", [])]
                     srv["secret_hints"] = {h["key"]: "••••" for h in body.get("headers", []) if h.get("value")}
@@ -133,9 +136,9 @@ class ConsoleTest(unittest.TestCase):
 
     @staticmethod
     def provider(name):
-        return dict(id=name, category="local", display_name=name.title(),
-                    key_env="API_KEY", url_env="URL", source="unset",
-                    effective_base_url="https://example.test/v1")
+        return {"id": name, "category": "local", "display_name": name.title(),
+                "key_env": "API_KEY", "url_env": "URL", "source": "unset",
+                "effective_base_url": "https://example.test/v1"}
 
     def assert_focused(self, name):
         row = self.page.locator("#row-" + name)
@@ -317,6 +320,7 @@ class ConsoleTest(unittest.TestCase):
         self.page.locator("#saveMcpBtn").click()
         expect(self.page.locator("#sectionHeading")).to_have_text("MCP Servers")
         expect(self.page.locator('[data-mcp-name="github"]')).to_be_visible()
+        self.assertNotIn("limits", self.mcp_servers[0]["spec"])
         # Disable keeps row visible with Disabled label.
         self.page.get_by_role("button", name="Disable", exact=True).click()
         expect(self.page.locator('[data-mcp-name="github"]')).to_contain_text("Disabled")
@@ -393,6 +397,119 @@ class ConsoleTest(unittest.TestCase):
         self.assertLess(btn_box["x"] + btn_box["width"], card_box["x"] + card_box["width"])
         self.assertGreater(btn_box["x"], card_box["x"] + card_box["width"] / 2)
         expect(self.page.locator("#copyLocalServiceBtn svg")).to_be_visible()
+
+    def test_mcp_limits_save_edit_and_reset(self):
+        self.page.locator('#navList [data-filter="mcp"]').click()
+        self.page.locator("#addMcpTopBtn").click()
+        modal = self.page.locator("#mcpModal")
+        modal.get_by_label("Server name").fill("notes")
+        modal.get_by_label("Endpoint URL").fill("https://example.test/notes")
+        expect(modal.get_by_label("Startup timeout")).to_be_hidden()
+        modal.locator(".mcp-limits summary").press("Enter")
+        for field in modal.get_by_role("spinbutton").all():
+            expect(field).to_have_value("")
+        modal.get_by_label("Startup timeout").fill("45")
+        modal.get_by_label("Max concurrent calls").fill("3")
+        modal.get_by_label("Queue capacity").fill("0")
+        self.page.locator("#saveMcpBtn").click()
+        row = self.page.locator('[data-mcp-name="notes"]')
+        save = row.get_by_role("button", name="Save", exact=True)
+        expect(save).to_be_disabled()
+        limits = {"startupTimeout": 45, "maxConcurrentCalls": 3, "queueCapacity": 0}
+        self.assertEqual(self.mcp_servers[0]["spec"]["limits"], limits)
+        expect(row.get_by_label("Queue capacity")).to_have_value("0")
+
+        # Pasting unrelated settings into the drawer must preserve saved limits.
+        self.page.locator("#mcpPasteInput").fill('{"notes":{"url":"https://example.test/new"}}')
+        self.page.locator("#mcpPasteParseBtn").click()
+        expect(row.get_by_label("Startup timeout")).to_have_value("45")
+        with self.page.expect_request("**/api/mcp-servers?name=notes") as update:
+            save.click()
+        self.assertNotIn("limits", update.value.post_data_json)
+        expect(row.locator(".mcp-summary")).to_contain_text("https://example.test/new")
+        expect(row.get_by_label("Queue capacity")).to_have_value("0")
+
+        row.get_by_label("Startup timeout").fill("")
+        row.get_by_label("Call timeout").fill("61")
+        with self.page.expect_request("**/api/mcp-servers?name=notes") as update:
+            save.click()
+        self.assertEqual(update.value.post_data_json["limits"],
+                         {"callTimeout": 61, "maxConcurrentCalls": 3, "queueCapacity": 0})
+        expect(save).to_be_disabled()
+        row.get_by_role("button", name="Reset to defaults").click()
+        with self.page.expect_request("**/api/mcp-servers?name=notes") as reset:
+            save.click()
+        self.assertEqual(reset.value.post_data_json["limits"], {})
+        expect(row.get_by_label("Call timeout")).to_be_hidden()
+        row.locator(".mcp-limits summary").click()
+        expect(row.get_by_label("Call timeout")).to_have_value("")
+        expect(row.get_by_label("Queue capacity")).to_have_value("")
+        expect(save).to_be_disabled()
+
+    def test_mcp_limit_ranges_and_queue_dependency(self):
+        self.page.locator('#navList [data-filter="mcp"]').click()
+        self.page.locator("#addMcpTopBtn").click()
+        modal = self.page.locator("#mcpModal")
+        modal.get_by_label("Server name").fill("notes")
+        modal.get_by_label("Endpoint URL").fill("https://example.test/notes")
+        modal.locator(".mcp-limits summary").click()
+        save = self.page.locator("#saveMcpBtn")
+        for label, low, high in [
+            ("Startup timeout", 1, 86400), ("Call timeout", 1, 86400),
+            ("Max concurrent calls", 1, 65535), ("Queue capacity", 0, 65535),
+            ("Max result size", 1, 16777216),
+        ]:
+            field = modal.get_by_label(label)
+            for value in [low - 1, high + 1, 1.5]:
+                field.fill(str(value))
+                expect(field).to_have_attribute("aria-invalid", "true")
+                expect(save).to_be_disabled()
+            for value in [low, high]:
+                field.fill(str(value))
+                expect(save).to_be_enabled()
+        modal.get_by_label("Queue capacity").fill("0")
+        modal.get_by_label("Max concurrent calls").fill("")
+        expect(modal.locator(".mcp-feedback:visible")).to_contain_text("Set max concurrent calls")
+        expect(save).to_be_disabled()
+        expect(self.page.locator("#testMcpBtn")).to_be_disabled()
+        modal.get_by_label("Transport").select_option("local")
+        modal.get_by_label("Executable").fill("notes.exe")
+        expect(save).to_be_disabled()
+        modal.get_by_label("Max concurrent calls").fill("1")
+        expect(save).to_be_enabled()
+        expect(modal.get_by_label("Queue capacity")).to_have_value("0")
+        self.page.set_viewport_size({"width": 375, "height": 800})
+        self.assertTrue(modal.locator(".modal-body").evaluate("el => el.scrollWidth <= el.clientWidth"))
+
+    def test_mcp_paste_limits_and_reject_invalid_entries(self):
+        self.page.locator('#navList [data-filter="mcp"]').click()
+        paste = self.page.locator("#mcpPasteInput")
+        parse = self.page.locator("#mcpPasteParseBtn")
+        paste.fill('{"command":"notes.exe","callTimeout":"private-value"}')
+        parse.click()
+        error = self.page.locator("#mcpPasteError")
+        expect(error).to_contain_text("Call timeout")
+        expect(error).not_to_contain_text("private-value")
+        paste.fill(json.dumps({"mcpServers": {
+            "local": {"command": "notes.exe", "maxConcurrentCalls": 2, "queueCapacity": 0},
+            "remote": {"url": "https://example.test/mcp", "callTimeout": 900, "maxResultBytes": 500},
+            "bad-queue": {"command": "notes.exe", "queueCapacity": 0},
+            "bad-timeout": {"url": "https://example.test/bad", "startupTimeout": 86401},
+            "bad-type": {"command": "bad.exe", "maxConcurrentCalls": True},
+        }}))
+        parse.click()
+        preview = self.page.locator("#mcpPastePreview")
+        for name in ["bad-queue", "bad-timeout", "bad-type"]:
+            expect(preview.get_by_role("checkbox", name=name)).to_be_disabled()
+        self.page.locator("#mcpPasteImportBtn").click()
+        expect(self.page.locator("[data-mcp-name]")).to_have_count(2)
+        self.assertEqual(self.mcp_servers[0]["spec"]["limits"], {"maxConcurrentCalls": 2, "queueCapacity": 0})
+        self.assertEqual(self.mcp_servers[1]["spec"]["limits"], {"callTimeout": 900, "maxResultBytes": 500})
+        row = self.page.locator('[data-mcp-name="local"]')
+        row.locator(".mcp-summary").click()
+        expect(row.get_by_label("Queue capacity")).to_have_value("0")
+        row.get_by_label("Max concurrent calls").fill("")
+        expect(row.get_by_role("button", name="Save", exact=True)).to_be_disabled()
 
     def test_paste_json_single_tolerant_and_multi_import(self):
         self.page.locator('button.nav-item[data-filter="mcp"]').click()
@@ -482,21 +599,116 @@ class ConsoleTest(unittest.TestCase):
         # 5. Add MCP Server modal collapsible paste-to-fill populates fields in place.
         self.page.locator("#addMcpTopBtn").click()
         self.page.locator("#mcpModal .mcp-paste-summary").click()
-        self.page.locator("#mcpModal .mcp-paste-details textarea").fill('"docs": {"url": "https://docs.example.test/mcp",}')
+        self.page.locator("#mcpModal .mcp-paste-details textarea").fill(
+            '"docs": {"url": "https://docs.example.test/mcp", "startupTimeout": 15,}')
         self.page.locator("#mcpModal .mcp-paste-details").get_by_role("button", name="Fill fields").click()
         expect(self.page.locator("#mcpModal input.plain-input")).to_have_value("docs")
         expect(self.page.locator('#mcpModal input[type="url"]')).to_have_value("https://docs.example.test/mcp")
+        expect(self.page.locator("#mcpModal").get_by_label("Startup timeout")).to_have_value("15")
 
 
 @unittest.skipUnless(os.environ.get("RUNVIL_CONSOLE_BIN"), "requires a local Agent build")
 class CatalogTest(unittest.TestCase):
-    """Use the real compiled catalog, isolated vault and a loopback Hub."""
+    """Use the compiled Agent, an isolated vault and loopback servers."""
+
+    def setUp(self):
+        self.binary = Path(os.environ["RUNVIL_CONSOLE_BIN"]).resolve(strict=True)
+        self.env = {k: v for k, v in os.environ.items()
+                    if k.upper() in {"SYSTEMROOT", "PATH", "TMP", "TEMP", "WINDIR"}}
+        self.env["RUNVIL_CREDENTIALS_DIR"] = self.enterContext(tempfile.TemporaryDirectory())
+        runtime = self.enterContext(sync_playwright())
+        self.browser = runtime.chromium.launch(channel="chrome")
+        self.addCleanup(self.browser.close)
+
+    def open_console(self):
+        server = subprocess.Popen([self.binary, "auth", "--no-open", "--focus", "hf"],
+                                  env=self.env, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(server.stderr.close)
+        self.addCleanup(server.wait, timeout=5)
+        self.addCleanup(server.terminate)
+        self.assertIn("listening at", server.stderr.readline())
+        page = self.browser.new_page()
+        page.set_default_timeout(5000)
+        page.goto(server.stderr.readline().strip())
+        return page, server
+
+    def test_mcp_limit_survives_restart_and_reset(self):
+        calls = []
+
+        class Notes(BaseHTTPRequestHandler):
+            def do_GET(self):
+                # Keep the background embedding lookup on this loopback fixture.
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                method = request["method"]
+                if method == "server/discover":
+                    result = {"resultType": "complete", "supportedVersions": ["2026-07-28"],
+                              "capabilities": {"tools": {}}, "ttlMs": 0, "cacheScope": "private",
+                              "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "notes", "version": "1"}}}
+                elif method == "tools/list":
+                    result = {"tools": [{"name": "read", "description": "Read the note",
+                                         "inputSchema": {"type": "object"}}]}
+                elif method == "tools/call":
+                    calls.append(request["params"]["name"])
+                    result = {"content": [{"type": "text", "text": "hello"}]}
+                else:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"jsonrpc": "2.0", "id": request["id"],
+                                             "result": result}).encode())
+
+        notes = self.enterContext(HTTPServer(("127.0.0.1", 0), Notes))
+        threading.Thread(target=notes.serve_forever, daemon=True).start()
+        self.addCleanup(notes.shutdown)
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        url = f"http://127.0.0.1:{notes.server_port}/mcp"
+        env = dict(self.env, HOME=root, USERPROFILE=root, OPENAI_API_KEY="fixture",
+                   RUNVIL_MODEL="openai/gpt-5", HF_ENDPOINT=url)
+
+        def call():
+            return subprocess.run([self.binary, "-", "--no-user-plugins", "--no-system-plugins"],
+                                  check=False, env=env, cwd=root, text=True, capture_output=True, timeout=15,
+                                  input="---\nrunvil: 0\nname: client\ndescription: Read\nuses: [mcp]\n---\n"
+                                        "\n## Run\n\n```lua\nreturn tools.call('mcp/notes__read', {})\n```\n")
+
+        page, server = self.open_console()
+        page.locator('#navList [data-filter="mcp"]').click()
+        page.locator("#addMcpTopBtn").click()
+        modal = page.locator("#mcpModal")
+        modal.get_by_label("Server name").fill("notes")
+        modal.get_by_label("Endpoint URL").fill(url)
+        modal.locator(".mcp-limits summary").click()
+        modal.get_by_label("Max result size").fill("4")
+        page.locator("#saveMcpBtn").click()
+        expect(page.locator('[data-mcp-name="notes"]')).to_be_visible()
+        page.locator("#doneTopBtn").click()
+        self.assertEqual(server.wait(timeout=5), 0)
+        limited = call()
+        self.assertNotEqual(limited.returncode, 0)
+        self.assertIn("MCP result exceeds 4 bytes", limited.stdout + limited.stderr)
+
+        page, server = self.open_console()
+        page.locator('#navList [data-filter="mcp"]').click()
+        row = page.locator('[data-mcp-name="notes"]')
+        row.locator(".mcp-summary").click()
+        expect(row.get_by_label("Max result size")).to_have_value("4")
+        row.get_by_role("button", name="Reset to defaults").click()
+        row.get_by_role("button", name="Save", exact=True).click()
+        page.locator("#doneTopBtn").click()
+        self.assertEqual(server.wait(timeout=5), 0)
+        default = call()
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertIn("hello", default.stdout)
+        self.assertEqual(calls, ["read", "read"])
 
     def test_catalog_and_hub_credentials(self):
-        binary = Path(os.environ["RUNVIL_CONSOLE_BIN"]).resolve(strict=True)
-        env = {k: v for k, v in os.environ.items()
-               if k.upper() in {"SYSTEMROOT", "PATH", "TMP", "TEMP", "WINDIR"}}
-        env["RUNVIL_CREDENTIALS_DIR"] = self.enterContext(tempfile.TemporaryDirectory())
+        binary, env = self.binary, self.env
         catalog = json.loads(subprocess.check_output(
             [binary, "auth", "status", "--json"], env=env, timeout=10))["providers"]
         requests = []
@@ -513,19 +725,7 @@ class CatalogTest(unittest.TestCase):
         threading.Thread(target=hub.serve_forever, daemon=True).start()
         self.addCleanup(hub.shutdown)
         mirror = f"http://127.0.0.1:{hub.server_port}/hub"
-        server = subprocess.Popen([binary, "auth", "--no-open", "--focus", "hf"],
-                                  env=env, stderr=subprocess.PIPE, text=True)
-        self.addCleanup(server.stderr.close)
-        self.addCleanup(server.wait, timeout=5)
-        self.addCleanup(server.terminate)
-        self.assertIn("listening at", server.stderr.readline())
-        url = server.stderr.readline().strip()
-        runtime = self.enterContext(sync_playwright())
-        browser = runtime.chromium.launch(channel="chrome")
-        self.addCleanup(browser.close)
-        page = browser.new_page()
-        page.set_default_timeout(5000)
-        page.goto(url)
+        page, server = self.open_console()
         row = page.locator("#row-huggingface")
         expect(row.locator(".key-input")).to_be_focused()
         self.assertCountEqual(page.locator(".prov-title").all_text_contents(),

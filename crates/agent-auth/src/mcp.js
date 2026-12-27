@@ -16,6 +16,33 @@ const RESERVED_HEADERS = new Set([
   'transfer-encoding',
 ]);
 
+// Keep the editor and flat mcp.json imports aligned with the MCP client's policy.
+const LIMIT_FIELDS = [
+  { key: 'startupTimeout', label: 'Startup timeout (seconds)', min: 1, max: 86400, placeholder: '120' },
+  { key: 'callTimeout', label: 'Call timeout (seconds)', min: 1, max: 86400, placeholder: '300' },
+  { key: 'maxConcurrentCalls', label: 'Max concurrent calls', min: 1, max: 65535, placeholder: 'Unlimited' },
+  { key: 'queueCapacity', label: 'Queue capacity', min: 0, max: 65535, placeholder: '0' },
+  { key: 'maxResultBytes', label: 'Max result size (bytes)', min: 1, max: 16777216, placeholder: '16777216' },
+];
+
+function limitErrors(limits) {
+  const errors = {};
+  for (const { key, label, min, max } of LIMIT_FIELDS) {
+    const value = limits[key];
+    if (value !== undefined && (!Number.isInteger(value) || value < min || value > max)) {
+      errors[key] = `${label} must be a whole number from ${min} to ${max}.`;
+    }
+  }
+  if (limits.queueCapacity !== undefined && limits.maxConcurrentCalls === undefined) {
+    errors.queueCapacity = 'Set max concurrent calls to use queue capacity.';
+  }
+  return errors;
+}
+
+function limitsChanged(limits, saved) {
+  return LIMIT_FIELDS.some(({ key }) => limits[key] !== saved?.[key]);
+}
+
 let nextId = 1;
 function uid(prefix) {
   nextId += 1;
@@ -38,6 +65,7 @@ function cloneServerDraft(server) {
       originalUrl: spec.url,
       name: server.name,
       enabled: Boolean(spec.enabled),
+      limits: { ...spec.limits },
       transport: 'remote',
       url: spec.url,
       command: '',
@@ -60,6 +88,7 @@ function cloneServerDraft(server) {
     originalUrl: '',
     name: server.name,
     enabled: Boolean(spec.enabled),
+    limits: { ...spec.limits },
     transport: 'local',
     url: '',
     command: spec.command ?? '',
@@ -84,6 +113,7 @@ function blankDraft(prefill = null) {
       originalUrl: '',
       name: '',
       enabled: true,
+      limits: {},
       transport: 'remote',
       url: '',
       command: '',
@@ -98,6 +128,7 @@ function blankDraft(prefill = null) {
     originalUrl: '',
     name: prefill.suggested_name ?? '',
     enabled: !prefill.requires_manual_review,
+    limits: {},
     transport: prefill.transport === 'local' ? 'local' : 'remote',
     url: prefill.url ?? '',
     command: prefill.command ?? '',
@@ -270,6 +301,12 @@ function normalizeMcpEntry(rawName, spec) {
       keys: [],
     };
   }
+  const limits = {};
+  for (const { key } of LIMIT_FIELDS) {
+    if (Object.hasOwn(spec, key)) limits[key] = spec[key];
+  }
+  const limitIssues = Object.values(limitErrors(limits));
+  if (limitIssues.length) return { name, draft: null, error: limitIssues.join(' '), keys: [] };
   const enabled = typeof spec.enabled === 'boolean' ? spec.enabled : true;
   if (hasUrl) {
     const mapped = normalizeStringMap(spec.headers, 'headers');
@@ -279,6 +316,7 @@ function normalizeMcpEntry(rawName, spec) {
       originalUrl: '',
       name,
       enabled,
+      limits,
       transport: 'remote',
       url: spec.url,
       command: '',
@@ -310,6 +348,7 @@ function normalizeMcpEntry(rawName, spec) {
     originalUrl: '',
     name,
     enabled,
+    limits,
     transport: 'local',
     url: '',
     command: spec.command,
@@ -354,6 +393,7 @@ function mergeDraftIntoExisting(server, pastedDraft) {
     originalUrl: server.spec.transport === 'remote' ? server.spec.url : '',
     name: server.name,
     enabled: pastedDraft.enabled,
+    limits: Object.keys(pastedDraft.limits).length ? pastedDraft.limits : { ...server.spec.limits },
     transport: pastedDraft.transport,
     url: pastedDraft.url,
     command: pastedDraft.command,
@@ -369,7 +409,7 @@ function splitArgsLines(text) {
   return text.split('\n').filter((line) => line.length > 0);
 }
 
-function toPayload(draft, isCreate) {
+function toPayload(draft, isCreate, savedLimits) {
   const rows = draft.rows
     .map((r) => ({ key: r.key.trim(), value: r.value, existing: r.existing }))
     .filter((r) => r.key.length > 0);
@@ -381,6 +421,8 @@ function toPayload(draft, isCreate) {
   });
   const base = { enabled: Boolean(draft.enabled) };
   if (isCreate) base.name = draft.name.trim();
+  // Omitting limits preserves the saved policy. An explicit empty object resets it.
+  if (limitsChanged(draft.limits, savedLimits)) base.limits = draft.limits;
   if (draft.transport === 'remote') {
     return Object.assign(base, {
       transport: 'remote',
@@ -470,6 +512,7 @@ function isDraftDirty(server, draft) {
   const spec = server.spec;
   if (Boolean(draft.enabled) !== Boolean(spec.enabled)) return true;
   if (draft.transport !== spec.transport) return true;
+  if (limitsChanged(draft.limits, spec.limits)) return true;
   if (draft.rows.some((r) => r.key.trim().length > 0 && r.value.trim().length > 0)) {
     return true;
   }
@@ -534,6 +577,62 @@ function statusDescriptor(server, probe) {
   return { led: 'led', chip: 'chip', label: 'Untested', text: 'Not probed yet.' };
 }
 
+function buildLimitFields(draft, feedbackId, onMutate) {
+  const details = el('details', 'mcp-limits');
+  details.open = Object.keys(draft.limits).length > 0;
+  const summary = el('summary', '', 'Execution limits (optional)');
+  const hint = el('div', 'mcp-limit-hint',
+    'Leave blank for defaults. Queue capacity requires a concurrent call limit. Use 0 to reject extra calls.');
+  hint.id = uid('mcp-limit-hint');
+  const grid = el('div', 'mcp-limit-grid');
+  const inputs = [];
+  for (const { key, label, min, max, placeholder } of LIMIT_FIELDS) {
+    const group = el('div', 'field-group');
+    const caption = el('label', '', label);
+    const input = el('input', 'url-input');
+    input.id = uid(`mcp-${key}`);
+    caption.htmlFor = input.id;
+    input.type = 'number';
+    input.inputMode = 'numeric';
+    input.min = min;
+    input.max = max;
+    input.step = 1;
+    input.placeholder = placeholder;
+    input.value = draft.limits[key] ?? '';
+    input.addEventListener('input', () => {
+      // Browsers expose an incomplete number (e.g. "-") as an empty value too.
+      if (input.value === '' && !input.validity.badInput) delete draft.limits[key];
+      else draft.limits[key] = input.valueAsNumber;
+      onMutate();
+    });
+    inputs.push({ key, input });
+    group.append(caption, input);
+    grid.append(group);
+  }
+
+  const reset = el('button', 'button button-outline', 'Reset to defaults');
+  reset.type = 'button';
+  reset.addEventListener('click', () => {
+    draft.limits = {};
+    for (const { input } of inputs) input.value = '';
+    onMutate();
+    inputs[0].input.focus();
+  });
+  grid.append(reset);
+  details.append(summary, hint, grid);
+
+  const validate = () => {
+    const errors = limitErrors(draft.limits);
+    reset.disabled = Object.keys(draft.limits).length === 0;
+    for (const { key, input } of inputs) {
+      input.setAttribute('aria-invalid', String(Boolean(errors[key])));
+      input.setAttribute('aria-describedby', errors[key] ? `${hint.id} ${feedbackId}` : hint.id);
+    }
+    return Object.values(errors);
+  };
+  return { element: details, validate };
+}
+
 function buildEditorFields({ draft, isCreate, existingNames, onMutate, onClearProbe }) {
   const wrap = el('div', 'mcp-editor-fields');
   const errorBox = el('div', 'mcp-feedback mcp-feedback--err');
@@ -542,9 +641,12 @@ function buildEditorFields({ draft, isCreate, existingNames, onMutate, onClearPr
   warnBox.hidden = true;
   const feedbackId = uid('mcp-fb');
   errorBox.id = feedbackId;
+  errorBox.setAttribute('aria-live', 'polite');
+  const limits = buildLimitFields(draft, feedbackId, onMutate);
 
   const updateInlineFeedback = () => {
     const { errors, warnings } = localDraftIssues(draft, existingNames, isCreate);
+    errors.push(...limits.validate());
     errorBox.textContent = errors.join(' ');
     errorBox.hidden = errors.length === 0;
     warnBox.textContent = warnings.join(' ');
@@ -808,7 +910,7 @@ function buildEditorFields({ draft, isCreate, existingNames, onMutate, onClearPr
 
   renderTransportBody();
   updateInlineFeedback();
-  wrap.append(errorBox, warnBox);
+  wrap.append(limits.element, errorBox, warnBox);
 
   return {
     element: wrap,
@@ -944,6 +1046,7 @@ export function createMcpController(ctx) {
       const next = entry.draft;
       modalDraft.name = next.name || modalDraft.name;
       modalDraft.enabled = next.enabled;
+      modalDraft.limits = next.limits;
       modalDraft.transport = next.transport;
       modalDraft.url = next.url;
       modalDraft.command = next.command;
@@ -1617,7 +1720,7 @@ export function createMcpController(ctx) {
     });
 
     saveBtn.addEventListener('click', () => {
-      const payload = toPayload(draft, false);
+      const payload = toPayload(draft, false, server.spec.limits);
       const clearProbe = isProbeRelevantChange(server, draft);
       ctx.trackSave(`mcp:edit:${server.name}`, async () => {
         busy.add(server.name);
