@@ -50,8 +50,27 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - name: Configure self-hosted Windows Rust toolchain
+        id: win-toolchain
+        if: runner.os == 'Windows' && runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          if ($env:CARGO_HOME -and (Test-Path "$env:CARGO_HOME\bin\rustc.exe")) {
+            $env:PATH = "$env:CARGO_HOME\bin;$env:PATH"
+            Add-Content -Path $env:GITHUB_PATH -Value "$env:CARGO_HOME\bin"
+          }
+          $ok = $false
+          if (Get-Command rustc -ErrorAction SilentlyContinue) {
+            rustc -vV | Out-Null
+            $ok = ($LASTEXITCODE -eq 0)
+          }
+          if (-not $ok) {
+            $global:LASTEXITCODE = 0
+            Add-Content -Path $env:GITHUB_ENV -Value "RUSTUP_HOME=$env:RUNNER_TEMP\rustup"
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "install=true"
+          }
       - uses: dtolnay/rust-toolchain@stable
-        if: runner.os != 'Windows' || runner.environment != 'self-hosted'
+        if: runner.os != 'Windows' || runner.environment != 'self-hosted' || steps.win-toolchain.outputs.install == 'true'
       - uses: Swatinem/rust-cache@v2
       - name: Build test targets
         run: cargo test --locked --workspace --all-targets --all-features --no-run
@@ -110,8 +129,27 @@ jobs:
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         shell: bash
         run: python3 .github/scripts/test-distribution.py check-action-metadata
+      - name: Configure self-hosted Windows Rust toolchain
+        id: win-toolchain
+        if: runner.os == 'Windows' && runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          if ($env:CARGO_HOME -and (Test-Path "$env:CARGO_HOME\bin\rustc.exe")) {
+            $env:PATH = "$env:CARGO_HOME\bin;$env:PATH"
+            Add-Content -Path $env:GITHUB_PATH -Value "$env:CARGO_HOME\bin"
+          }
+          $ok = $false
+          if (Get-Command rustc -ErrorAction SilentlyContinue) {
+            rustc -vV | Out-Null
+            $ok = ($LASTEXITCODE -eq 0)
+          }
+          if (-not $ok) {
+            $global:LASTEXITCODE = 0
+            Add-Content -Path $env:GITHUB_ENV -Value "RUSTUP_HOME=$env:RUNNER_TEMP\rustup"
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "install=true"
+          }
       - uses: dtolnay/rust-toolchain@stable
-        if: runner.os != 'Windows' || runner.environment != 'self-hosted'
+        if: runner.os != 'Windows' || runner.environment != 'self-hosted' || steps.win-toolchain.outputs.install == 'true'
       - uses: Swatinem/rust-cache@v2
         with:
           key: installer-smoke-${{ matrix.target }}
