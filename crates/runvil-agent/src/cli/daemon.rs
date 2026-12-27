@@ -231,19 +231,29 @@ fn resolve_input(
 }
 
 fn resolve_paths(values: &mut Map<String, Value>) -> Result<(), String> {
-    // The daemon may have started in another shell. Absolutize only caller
-    // paths, never workspace names, archived paths, or an implicit disk grant.
+    // The daemon may have started in another shell. Absolutize workdir first
+    // so relative prompt/journal/output paths match daemon-side resolution.
+    // Never absolutize workspace names, archived paths, or add an implicit disk grant.
+    let base = if let Some(workdir) = values.get_mut("workdir") {
+        absolute(workdir, None)?;
+        workdir.as_str().map(path::PathBuf::from)
+    } else {
+        None
+    };
     let workspace = values.contains_key("workspace") || values.contains_key("workspace_id");
     for (name, value) in values {
         match name.as_str() {
+            "workdir" => {}
             "prompt" if workspace => {}
             "journal" if value.as_str() == Some(":memory:") => {}
-            "prompt" | "journal" | "workdir" | "workspace" | "directory" | "output" | "trace"
-            | "dump_store" => absolute(value)?,
+            "workspace" | "directory" => absolute(value, None)?,
+            "prompt" | "journal" | "output" | "trace" | "dump_store" => {
+                absolute(value, base.as_deref())?;
+            }
             "include_dirs" => {
                 if let Value::Array(dirs) = value {
                     for dir in dirs {
-                        absolute(dir)?;
+                        absolute(dir, base.as_deref())?;
                     }
                 }
             }
@@ -253,12 +263,20 @@ fn resolve_paths(values: &mut Map<String, Value>) -> Result<(), String> {
     Ok(())
 }
 
-fn absolute(value: &mut Value) -> Result<(), String> {
+fn absolute(value: &mut Value, base: Option<&path::Path>) -> Result<(), String> {
     let Value::String(text) = value else {
         unreachable!("catalog path values are strings");
     };
-    *text = path::absolute(text.as_str())
-        .map_err(|e| format!("Cannot resolve the path from this directory: {e}"))?
+    let raw = path::Path::new(text.as_str());
+    let resolved = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else if let Some(dir) = base {
+        dir.join(raw)
+    } else {
+        path::absolute(raw)
+            .map_err(|e| format!("Cannot resolve the path from this directory: {e}"))?
+    };
+    *text = resolved
         .into_os_string()
         .into_string()
         .map_err(|_| String::from("The resolved path must be UTF-8."))?;

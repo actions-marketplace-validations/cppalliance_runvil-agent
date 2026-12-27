@@ -349,8 +349,10 @@ impl JobRegistry {
     ) -> Option<(Value, bool)> {
         let job = self.index().jobs.get(job_id).cloned()?;
         // Register before checking completion. notify_waiters wakes every
-        // existing Notified, even one that hasn't yet been polled.
+        // enabled Notified, even one that hasn't yet been polled.
         let done = job.done.notified();
+        tokio::pin!(done);
+        done.as_mut().enable();
         let progress = {
             let record = job.record();
             if record.finished.is_some() || wait.is_zero() {
@@ -378,7 +380,7 @@ impl JobRegistry {
         };
         tokio::select! {
             biased;
-            () = done => {},
+            () = &mut done => {},
             () = tokio::time::sleep(wait) => {},
             () = updates => {},
         }

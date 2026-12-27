@@ -238,6 +238,24 @@ fn caller_paths_are_absolute_without_granting_disk_access() {
     ]);
     assert_eq!(inspect.arguments["read_store"], "0:note");
     assert_eq!(inspect.arguments["read_vfs"], "/raw");
+    let project = path::absolute("project").unwrap();
+    let with_workdir = parse_daemon(&[
+        "run",
+        "prompt.md",
+        "--workdir",
+        "project",
+        "--journal",
+        "runs.db",
+    ]);
+    assert_eq!(with_workdir.arguments["workdir"], json!(project));
+    assert_eq!(
+        with_workdir.arguments["prompt"],
+        json!(project.join("prompt.md"))
+    );
+    assert_eq!(
+        with_workdir.arguments["journal"],
+        json!(project.join("runs.db"))
+    );
 }
 
 #[test]
