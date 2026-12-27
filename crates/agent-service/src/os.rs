@@ -209,6 +209,21 @@ pub fn cursor_mcp_snippet(port: u16) -> String {
     )
 }
 
+fn current_windows_user() -> Option<String> {
+    let user = std::env::var("USERNAME")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())?;
+    let domain = std::env::var("USERDOMAIN")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    Some(match domain {
+        Some(d) => format!("{d}\\{user}"),
+        None => user,
+    })
+}
+
 fn render_manifest(
     platform: ServicePlatform,
     exe: &Path,
@@ -216,7 +231,9 @@ fn render_manifest(
     run_dir: Option<&Path>,
 ) -> String {
     match platform {
-        ServicePlatform::Windows => render_windows_task_xml(exe, args),
+        ServicePlatform::Windows => {
+            render_windows_task_xml(exe, args, current_windows_user().as_deref())
+        }
         ServicePlatform::MacOs => render_macos_plist(exe, args, run_dir),
         ServicePlatform::Linux => render_linux_systemd_unit(exe, args, run_dir),
     }
@@ -224,7 +241,11 @@ fn render_manifest(
 
 /// Renders the Windows Task Scheduler XML manifest launching `conhost.exe` with
 /// `--headless "<exe>" <args...>`.
-pub(crate) fn render_windows_task_xml(exe: &Path, args: &[String]) -> String {
+pub(crate) fn render_windows_task_xml(
+    exe: &Path,
+    args: &[String],
+    user_id: Option<&str>,
+) -> String {
     let mut cmd_args = String::from("--headless ");
     cmd_args.push_str(&quote_windows_arg(&exe.to_string_lossy(), true));
     for arg in args {
@@ -232,10 +253,13 @@ pub(crate) fn render_windows_task_xml(exe: &Path, args: &[String]) -> String {
         cmd_args.push_str(&quote_windows_arg(arg, false));
     }
     let escaped_args = xml_escape(&cmd_args);
+    let user_line = user_id.map_or_else(String::new, |uid| {
+        format!("      <UserId>{}</UserId>\n", xml_escape(uid))
+    });
 
     format!(
         concat!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n",
             "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n",
             "  <RegistrationInfo>\n",
             "    <Description>Runvil local agent daemon</Description>\n",
@@ -243,10 +267,12 @@ pub(crate) fn render_windows_task_xml(exe: &Path, args: &[String]) -> String {
             "  <Triggers>\n",
             "    <LogonTrigger>\n",
             "      <Enabled>true</Enabled>\n",
+            "{user_line}",
             "    </LogonTrigger>\n",
             "  </Triggers>\n",
             "  <Principals>\n",
             "    <Principal id=\"Author\">\n",
+            "{user_line}",
             "      <LogonType>InteractiveToken</LogonType>\n",
             "      <RunLevel>LeastPrivilege</RunLevel>\n",
             "    </Principal>\n",
@@ -272,6 +298,7 @@ pub(crate) fn render_windows_task_xml(exe: &Path, args: &[String]) -> String {
             "  </Actions>\n",
             "</Task>\n",
         ),
+        user_line = user_line,
         escaped_args = escaped_args
     )
 }
@@ -435,6 +462,15 @@ fn escape_systemd_quoted(value: &str) -> String {
     out
 }
 
+fn encode_utf16le_bom(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(2 + text.len() * 2);
+    bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
 #[cfg(target_os = "windows")]
 async fn install_platform_service(
     config: &ServiceConfig,
@@ -443,7 +479,7 @@ async fn install_platform_service(
     let dir = config.effective_run_dir();
     crate::discovery::ensure_private_dir(&dir)?;
     let xml_path = dir.join(WINDOWS_TASK_FILE);
-    std::fs::write(&xml_path, manifest)?;
+    std::fs::write(&xml_path, encode_utf16le_bom(manifest))?;
 
     let xml_str = xml_path.to_string_lossy().into_owned();
     run_checked_command(
@@ -706,9 +742,19 @@ mod tests {
             String::from("8190"),
             String::from("--no-keyring"),
         ];
-        let xml = render_windows_task_xml(exe, &args);
+        let xml = render_windows_task_xml(exe, &args, Some(r"DOMAIN\alice & bob"));
 
+        assert!(
+            xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-16\"?>"),
+            "{xml}"
+        );
         assert!(xml.contains("<LogonTrigger>"), "{xml}");
+        assert_eq!(
+            xml.matches("<UserId>DOMAIN\\alice &amp; bob</UserId>")
+                .count(),
+            2,
+            "{xml}"
+        );
         assert!(
             xml.contains("<LogonType>InteractiveToken</LogonType>"),
             "{xml}"
@@ -735,6 +781,13 @@ mod tests {
             ),
             "{xml}"
         );
+
+        let bytes = encode_utf16le_bom(&xml);
+        assert_eq!(&bytes[..2], &[0xFF, 0xFE]);
+        let (pairs, remainder) = bytes[2..].as_chunks::<2>();
+        assert!(remainder.is_empty());
+        let units: Vec<u16> = pairs.iter().map(|&pair| u16::from_le_bytes(pair)).collect();
+        assert_eq!(String::from_utf16(&units).expect("valid UTF-16"), xml);
     }
 
     #[test]
