@@ -10,6 +10,8 @@ use serde_json::Value;
 use super::table;
 use crate::cli::InspectArgs;
 
+const ARCHIVE_SECTIONS: [&str; 5] = ["details", "manifest", "rounds", "source_index", "sources"];
+
 pub(super) fn format_recorded_run_line(run_id: i64, usage: Option<&TokenTotals>) -> String {
     let Some(totals) = usage.filter(|u| u.calls > 0) else {
         return format!("recorded: run {run_id}");
@@ -71,8 +73,9 @@ pub(super) fn render_inspect_text(
             "store_file",
             "vfs_file",
         ]
-        .iter()
-        .any(|name| view.fields.contains_key(*name));
+        .into_iter()
+        .chain(ARCHIVE_SECTIONS)
+        .any(|name| view.fields.contains_key(name));
 
     write_usage_sections(&mut out, view, summary_only);
 
@@ -85,6 +88,19 @@ pub(super) fn render_inspect_text(
         }
     }
     write_stores_and_vfs(&mut out, view);
+    for section in ARCHIVE_SECTIONS {
+        let Some(value) = view.fields.get(section) else {
+            continue;
+        };
+        let _ = write!(out, "\n\n{section}:");
+        if value.is_null() {
+            out.push_str(" unavailable in this journal");
+        } else if section == "sources" {
+            write_sources(&mut out, value);
+        } else {
+            let _ = write!(out, "\n{value:#}");
+        }
+    }
 
     if let Some(failure) = view.fields.get("failure") {
         write_recovery(&mut out, view, failure);
@@ -101,9 +117,34 @@ pub(super) fn render_inspect_text(
     redactor.redact_str(&out).into_owned()
 }
 
+fn write_sources(out: &mut String, sources: &Value) {
+    for (name, value) in entries(sources) {
+        let _ = write!(out, "\n  {name:?}");
+        if let Some(text) = value.as_str() {
+            for line in text.lines() {
+                out.push_str("\n    ");
+                for ch in line.chars() {
+                    if ch.is_control() && ch != '\t' {
+                        out.extend(ch.escape_default());
+                    } else {
+                        out.push(ch);
+                    }
+                }
+            }
+        } else {
+            let _ = write!(out, " {value}");
+        }
+    }
+}
+
 fn write_recovery(out: &mut String, view: &InspectReport, failure: &Value) {
     let id = view.info.id.get();
-    let journal = view.fields["journal"].as_str().unwrap_or_default();
+    let journal = view
+        .fields
+        .get("journal")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .map_or_else(String::new, |path| format!(" --journal \"{path}\""));
     if let Some(section) = failure["failing_section"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -112,14 +153,14 @@ fn write_recovery(out: &mut String, view: &InspectReport, failure: &Value) {
     {
         let _ = write!(
             out,
-            "\n\nrecovery: runvil replay {id} --journal \"{journal}\" --prompt \"path/to/edited.md\" \
+            "\n\nrecovery: runvil replay {id}{journal} --prompt \"path/to/edited.md\" \
              --until-before {section:?} --until-task {task} --occurrence {n}\n  \
              Replace the prompt path. Live work can repeat writes."
         );
     } else {
         let _ = write!(
             out,
-            "\n\nrecovery: runvil inspect {id} --journal \"{journal}\" --events --tail 10"
+            "\n\nrecovery: runvil inspect {id}{journal} --events --tail 10"
         );
     }
 }
@@ -223,13 +264,13 @@ fn write_summary_blocks(out: &mut String, view: &InspectReport) {
 
     out.push_str("\n\nfiles:");
     let mut any_file = false;
-    for (chain, files) in entries(&view.fields["store_index"]) {
+    for (chain, files) in view.fields.get("store_index").into_iter().flat_map(entries) {
         for (path, bytes) in entries(files) {
             any_file = true;
             let _ = write!(out, "\n  store/{chain}/{path} ({bytes} bytes)");
         }
     }
-    for (path, bytes) in entries(&view.fields["vfs_index"]) {
+    for (path, bytes) in view.fields.get("vfs_index").into_iter().flat_map(entries) {
         any_file = true;
         let _ = write!(out, "\n  vfs/{path} ({bytes} bytes)");
     }

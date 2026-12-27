@@ -9,12 +9,10 @@ mod json;
 mod table;
 mod text;
 
-use std::fmt::Write as _;
 use std::num::NonZeroUsize;
 
 use agent_host::{InspectKind, InspectQuery, Redactor};
 use runvil_journal::TokenTotals;
-use serde_json::Value;
 
 use crate::cli::{InspectArgs, RunsArgs};
 use crate::diagnostics::{Diagnostic, ExitKind};
@@ -63,22 +61,7 @@ pub(crate) async fn run_inspect(
         return json::render_inspect_json(report, redactor);
     }
 
-    let mut out = text::render_inspect_text(args, &report, redactor);
-    for section in ["details", "manifest", "rounds", "source_index", "sources"] {
-        let Some(value) = report.fields.get(section) else {
-            continue;
-        };
-        let _ = write!(out, "\n\n{section}:");
-        if value.is_null() {
-            out.push_str(" unavailable in this journal");
-        } else if section == "sources" {
-            write_sources(&mut out, value);
-        } else {
-            out.push('\n');
-            out.push_str(&json::pretty(value)?);
-        }
-    }
-    Ok(out)
+    Ok(text::render_inspect_text(args, &report, redactor))
 }
 
 fn inspect_views(args: &InspectArgs) -> Vec<InspectKind> {
@@ -105,28 +88,6 @@ fn inspect_views(args: &InspectArgs) -> Vec<InspectKind> {
         views.push(InspectKind::Source(name.clone()));
     }
     views
-}
-
-fn write_sources(out: &mut String, sources: &Value) {
-    if let Some(entries) = sources.as_object() {
-        for (name, value) in entries {
-            let _ = write!(out, "\n  {name:?}");
-            if let Some(text) = value.as_str() {
-                for line in text.lines() {
-                    out.push_str("\n    ");
-                    for ch in line.chars() {
-                        if ch.is_control() && ch != '\t' {
-                            out.extend(ch.escape_default());
-                        } else {
-                            out.push(ch);
-                        }
-                    }
-                }
-            } else {
-                let _ = write!(out, " {value}");
-            }
-        }
-    }
 }
 
 fn json_error(error: &serde_json::Error) -> Diagnostic {
@@ -317,6 +278,30 @@ mod tests {
         );
 
         assert!(!text_out.contains("secret-tok-99"));
+    }
+
+    #[test]
+    fn sparse_reports_keep_archive_views_ahead_of_recovery_and_export() {
+        let mut view = sample_report(false);
+        view.fields.clear();
+        view.fields.insert("failure".into(), json!({}));
+        view.fields
+            .insert("dumped".into(), json!({"dir":"snap","files":[]}));
+        let render = |view: &InspectReport| {
+            text::render_inspect_text(&base_inspect_args(), view, &Redactor::default())
+        };
+        let summary = render(&view);
+        assert!(summary.contains("\nfiles:\n  (none)"));
+        assert!(!summary.contains("--journal \"\""));
+        for key in ["details", "manifest", "rounds", "source_index", "sources"] {
+            view.fields.insert(key.into(), Value::Null);
+            let text = render(&view);
+            assert!(!text.contains("\nsections:") && !text.contains("\nfiles:"));
+            let archive = text.find(&format!("\n{key}: unavailable")).unwrap();
+            let recovery = text.find("\nrecovery:").unwrap();
+            assert!(archive < recovery && recovery < text.find("\ndumped:").unwrap());
+            view.fields.remove(key);
+        }
     }
 
     #[test]

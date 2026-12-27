@@ -256,6 +256,7 @@ fn check_rounds(dir: &Path, rounds: &Value) {
     }
     let human = stdout(dir, &["inspect", "1", "--rounds", "--tail", "1"]);
     assert!(human.contains("strong") && human.contains(BINDING_DESCRIPTION));
+    assert!(!human.contains("\nsections:") && !human.contains("\nfiles:"));
     assert!(!human.contains("private-message"));
 }
 
@@ -358,6 +359,9 @@ fn cli_detail_windows_cap_record_counts_and_honor_exclusive_cutoffs() {
     assert_eq!(tail["details"]["records"][199]["seq"], 209);
     assert_eq!(tail["details"]["has_more"], false);
     assert_eq!(tail["details"]["next_from_seq"], Value::Null);
+    let text = stdout(dir, &["inspect", "1", "--manifest", "--dump-store", "snap"]);
+    let (_, after_manifest) = text.split_once("\nmanifest:").expect("manifest");
+    assert!(after_manifest.contains("\ndumped:"));
 }
 
 #[tokio::test]
