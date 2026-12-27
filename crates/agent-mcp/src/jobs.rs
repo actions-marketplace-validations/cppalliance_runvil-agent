@@ -161,6 +161,7 @@ struct Index {
     retries: BTreeMap<[u8; 32], String>,
     tasks: BTreeMap<String, String>,
     completed: VecDeque<(Instant, String)>,
+    last_finished: Option<Instant>,
 }
 
 impl Index {
@@ -272,6 +273,18 @@ impl JobRegistry {
         self.index().completed.len() as u64
     }
 
+    /// Take the active count and completion time under the same lock.
+    pub(crate) fn idle_secs(&self, last_request: Instant) -> u64 {
+        let index = self.index();
+        if index.active_count() != 0 {
+            return 0;
+        }
+        let last = index
+            .last_finished
+            .map_or(last_request, |at| at.max(last_request));
+        last.elapsed().as_secs()
+    }
+
     /// Check a submission before resolving any external resources. A hit
     /// remains usable after the original workspace is closed.
     pub(crate) fn recover(&self, retry: &Retry) -> Result<Option<String>, AdmissionError> {
@@ -324,6 +337,7 @@ impl JobRegistry {
         let mut record = job.record();
         record.finish_progress(telemetry);
         let now = Instant::now();
+        index.last_finished = Some(now);
         record.finished = Some(Finished {
             at: now,
             wall_time: OffsetDateTime::now_utc(),

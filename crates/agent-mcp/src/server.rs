@@ -5,8 +5,7 @@ mod sessions;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_host::SharedRuntime;
@@ -139,21 +138,33 @@ struct DaemonState {
     daemon_token: String,
     mcp: StreamableHttpService<Handler, Sessions>,
     jobs: Arc<JobRegistry>,
-    last_activity_secs: AtomicU64,
+    last_request: Mutex<Instant>,
     shutdown_tx: watch::Sender<bool>,
 }
 
 impl DaemonState {
     fn touch(&self) {
-        let elapsed = self.started_at.elapsed().as_secs();
-        self.last_activity_secs.store(elapsed, Ordering::Relaxed);
+        let mut last = self
+            .last_request
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *last = Instant::now();
     }
 
     fn idle_secs(&self) -> u64 {
-        let now = self.started_at.elapsed().as_secs();
-        let last = self.last_activity_secs.load(Ordering::Relaxed);
-        now.saturating_sub(last)
+        let last = self
+            .last_request
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.jobs.idle_secs(*last)
     }
+}
+
+pub(crate) fn validate_idle_timeout(seconds: Option<u64>) -> Result<(), McpError> {
+    if seconds == Some(0) {
+        return Err(McpError::Config("Idle timeout must be positive.".into()));
+    }
+    Ok(())
 }
 
 /// Starts the loopback MCP HTTP daemon in the background and returns its
@@ -163,6 +174,7 @@ impl DaemonState {
 /// Returns [`McpError`] if binding `127.0.0.1:<port>` or writing `daemon.json`
 /// fails.
 pub async fn start_server(options: ServeOptions) -> Result<ServerHandle, McpError> {
+    validate_idle_timeout(options.idle_timeout_secs)?;
     if let Some(rps) = options.search_rps {
         runvil_client::RateLimit::per_second(rps).map_err(|err| McpError::Config(err.message))?;
     }
@@ -214,7 +226,7 @@ pub async fn start_server(options: ServeOptions) -> Result<ServerHandle, McpErro
         daemon_token: daemon_token.clone(),
         mcp,
         jobs,
-        last_activity_secs: AtomicU64::new(0),
+        last_request: Mutex::new(Instant::now()),
         shutdown_tx: shutdown_tx.clone(),
     });
 
@@ -291,7 +303,6 @@ async fn run_accept_loop(
             }
             _ = idle_tick.tick() => {
                 if let Some(limit) = idle_timeout_secs
-                    && state.jobs.active_count() == 0
                     && state.idle_secs() >= limit
                 {
                     break;

@@ -69,6 +69,7 @@ pub async fn run_stdio_bridge(options: BridgeOptions) -> Result<(), McpError> {
 }
 
 async fn resolve_target_url(options: &BridgeOptions) -> Result<String, McpError> {
+    crate::server::validate_idle_timeout(options.idle_timeout_secs)?;
     if let Some(ref explicit) = options.url {
         let trimmed = explicit.trim();
         if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
@@ -208,6 +209,19 @@ mod tests {
     use super::*;
 
     type TestError = Box<dyn std::error::Error + Send + Sync>;
+
+    #[tokio::test]
+    async fn zero_idle_timeout_fails_before_discovery() {
+        let options = BridgeOptions {
+            url: Some("http://127.0.0.1:8190/mcp".into()),
+            idle_timeout_secs: Some(0),
+            ..BridgeOptions::default()
+        };
+        assert!(matches!(
+            resolve_target_url(&options).await,
+            Err(McpError::Config(_))
+        ));
+    }
 
     async fn first_post(request: Request<Incoming>) -> Result<Response<Full<Bytes>>, TestError> {
         assert_eq!(request.headers()["mcp-method"], "tools/call");

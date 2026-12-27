@@ -782,6 +782,62 @@ async fn modern_tasks_are_request_scoped_and_embed_the_same_private_job_result()
 }
 
 #[tokio::test]
+async fn detached_job_gets_a_full_idle_window_after_completion() {
+    let options = ServeOptions {
+        port: 0,
+        no_keyring: true,
+        publish_daemon_file: false,
+        idle_timeout_secs: Some(0),
+        ..ServeOptions::default()
+    };
+    assert!(matches!(
+        start_server(options.clone()).await,
+        Err(agent_mcp::McpError::Config(_))
+    ));
+    let handle = start_server(ServeOptions {
+        idle_timeout_secs: Some(3),
+        ..options
+    })
+    .await
+    .expect("start");
+    let dir = TempDir::new().expect("prompt directory");
+    let prompt = dir.path().join("slow.md");
+    // Finish before the four-second idle tick, after the original deadline.
+    std::fs::write(&prompt, SLOW.replace("0.35", "3.5")).expect("slow prompt");
+    let submitted = modern_rpc(
+        &loopback_client(),
+        &handle,
+        1,
+        "tools/call",
+        json!({"name":"runvil_run","arguments":{"prompt":prompt,"offline":true,"wait_seconds":0}}),
+        false,
+    )
+    .await;
+    let id = submitted["structuredContent"]["job_id"]
+        .as_str()
+        .expect("receipt");
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    let requested = Instant::now();
+    let receipt = modern_rpc(
+        &loopback_client(),
+        &handle,
+        2,
+        "tools/call",
+        json!({"name":"runvil_get_job","arguments":{"job_id":id,"wait_seconds":0}}),
+        false,
+    )
+    .await;
+    assert_eq!(
+        receipt["structuredContent"]["status"], "completed",
+        "{receipt}"
+    );
+    tokio::time::timeout(Duration::from_secs(7), handle.wait())
+        .await
+        .expect("idle shutdown");
+    assert!(requested.elapsed() >= Duration::from_secs(3));
+}
+
+#[tokio::test]
 async fn background_job_survives_disconnect_emits_no_journal_note_and_cancels() {
     let temp = TempDir::new().expect("tempdir");
     let slow = temp.path().join("slow.md");
