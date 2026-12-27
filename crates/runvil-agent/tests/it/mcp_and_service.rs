@@ -24,6 +24,18 @@ fn version_flags_report_the_agent_build() {
         );
         assert!(line.starts_with(concat!("runvil ", env!("CARGO_PKG_VERSION"), " (")));
         assert!(line.trim().ends_with(" UTC)"));
+        if let Some(commit) = agent_host::BUILD_COMMIT {
+            assert!(line.contains(commit), "{line}");
+        } else {
+            assert_eq!(
+                line.trim(),
+                format!(
+                    "runvil {} ({})",
+                    env!("CARGO_PKG_VERSION"),
+                    agent_host::BUILT_AT
+                )
+            );
+        }
     }
 }
 

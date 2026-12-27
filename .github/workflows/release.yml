@@ -136,6 +136,7 @@ jobs:
       - name: Build release binary
         env:
           RUSTFLAGS: ${{ matrix.ext == 'zip' && '-C target-feature=+crt-static' || '' }}
+          RUNVIL_BUILD_COMMIT: ${{ needs.prepare.outputs.commit }}
         run: cargo build --locked --release -p runvil-agent --bin runvil --target ${{ matrix.target }}
 
       - name: Stage the pinned CPU library and notices
