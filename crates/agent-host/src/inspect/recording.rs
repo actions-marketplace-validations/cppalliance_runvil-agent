@@ -1,4 +1,4 @@
-//! Adapters for the catalog's validated recording arguments.
+//! Validate recording arguments against the catalog before opening a journal.
 //!
 //! ## Invariants
 //!
@@ -29,7 +29,27 @@ fn required(args: &Map<String, Value>, name: &str) -> Diagnostic {
     )
 }
 
-fn recording_query(args: &Map<String, Value>) -> Result<InspectQuery, Diagnostic> {
+fn recording_query(operation: &str, args: &Map<String, Value>) -> Result<InspectQuery, Diagnostic> {
+    crate::operation(operation)
+        .ok_or_else(|| {
+            Diagnostic::new(
+                ExitKind::Runtime,
+                "inspect.catalog_error",
+                format!("Missing recording operation: {operation}"),
+                "The operation catalog is incomplete.",
+                "Check the installed version of Runvil.",
+            )
+        })?
+        .validate(args)
+        .map_err(|message| {
+            Diagnostic::new(
+                ExitKind::UsageOrCheck,
+                "inspect.invalid_argument",
+                message,
+                "The recording arguments are invalid.",
+                format!("Check the arguments in runvil doc {operation}."),
+            )
+        })?;
     let id = args
         .get("run_id")
         .and_then(Value::as_i64)
@@ -55,16 +75,16 @@ fn number(args: &Map<String, Value>, name: &str) -> Result<Option<usize>, Diagno
         .transpose()
 }
 
-/// Reads a recording using the catalog's validated inspection options.
+/// Validates the inspection options and reads the recording.
 /// Each selected record stream has its own window and continuation cursor.
 ///
 /// # Errors
-/// Returns a diagnostic for missing or unreadable recordings, sources or files.
+/// Returns a diagnostic for invalid arguments or unreadable recordings, sources or files.
 pub async fn inspect_recording(
     args: &Map<String, Value>,
     redactor: &Redactor,
 ) -> Result<Value, Diagnostic> {
-    let mut query = recording_query(args)?;
+    let mut query = recording_query("inspect", args)?;
     let text = |name: &str| args.get(name).and_then(Value::as_str).map(str::to_owned);
     query.task = text("task");
     query.read_store = text("read_store");
@@ -109,13 +129,13 @@ pub async fn inspect_recording(
 /// A matching existing file counts as exported. A conflict stops the write.
 ///
 /// # Errors
-/// Returns a diagnostic for an unreadable recording or a failed export.
+/// Returns a diagnostic for invalid arguments, an unreadable recording or a failed export.
 /// Files written before a failure remain in the directory.
 pub async fn export_recording(
     args: &Map<String, Value>,
     redactor: &Redactor,
 ) -> Result<Value, Diagnostic> {
-    let query = recording_query(args)?;
+    let query = recording_query("export", args)?;
     let dir = args
         .get("directory")
         .and_then(Value::as_str)
@@ -157,4 +177,33 @@ fn export_error(error: &dyn std::fmt::Display) -> Diagnostic {
         "The export may be partial. Files already written contain unredacted data.",
         "Check the destination and retry in a trusted empty directory. Conflicting files are never overwritten.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn direct_calls_reject_invalid_options_before_opening_the_journal() {
+        let redactor = Redactor::default();
+        for args in [
+            json!({"journal":"j.db", "run_id":1, "events":"true"}),
+            json!({"journal":"j.db", "run_id":1, "events":true, "tail":1, "limit":1}),
+            json!({"journal":":memory:", "run_id":1}),
+        ] {
+            let err = inspect_recording(args.as_object().unwrap(), &redactor)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "inspect.invalid_argument");
+        }
+        for args in [
+            json!({"journal":"j.db", "run_id":1, "directory":"out", "events":true}),
+            json!({"journal":":memory:", "run_id":1, "directory":"out"}),
+        ] {
+            let err = export_recording(args.as_object().unwrap(), &redactor)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "inspect.invalid_argument");
+        }
+    }
 }

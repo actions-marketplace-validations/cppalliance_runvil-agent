@@ -543,9 +543,12 @@ impl InspectQuery {
 
     /// Also exports the exact, unredacted snapshot to a trusted directory.
     /// All requested reads must succeed before the first write.
+    /// Retrying the same snapshot counts matching files as exported. A file
+    /// with different contents stops the export without being overwritten.
     ///
     /// # Errors
-    /// As for [`Self::report`]. Export failures may leave a partial snapshot.
+    /// As for [`Self::report`]. Files written before an export failure remain
+    /// in place. Resolve conflicts or retry in a trusted empty directory.
     pub async fn report_and_export(
         &self,
         views: &[InspectKind],
