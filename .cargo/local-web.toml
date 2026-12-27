@@ -1,4 +1,7 @@
 include = ["local-api.toml"]
 
+# `runvil-core` retired `crates-client/runvil-client` in `9690b680` and moved
+# it to `crates-host/host-client`. Keep the `local-api.toml` include so
+# `runvil-plugin-web` and `local.toml` resolve the sibling Plugin API checkout.
 [patch."https://github.com/cppalliance/runvil-core"]
-runvil-client = { path = "../runvil-core/crates-client/runvil-client" }
+host-client = { path = "../runvil-core/crates-host/host-client" }
