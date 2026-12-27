@@ -56,9 +56,10 @@ pub(crate) async fn read_resource(
     }
     if uri == "runvil://models/roles" {
         let payload = json!({"storage":if no_keyring {"disabled (--no-keyring)"}else{"startup snapshot"},"roles":runtime.role_defaults()});
-        let text = Redactor::from_env(None).redact_json(&payload).to_string();
+        let text = runtime.redactor().redact_json(&payload).to_string();
         return Ok(("application/json", text));
     }
+    let uri = runtime.redactor().redact_str(uri);
     Err(format!(
         "unknown resource URI `{uri}` (expected `runvil://docs/index`, `runvil://docs/model-card`, `runvil://docs/{{topic}}`, or `runvil://models/roles`)"
     ))
@@ -68,6 +69,7 @@ pub(crate) async fn help(
     runtime: &SharedRuntime,
     topics: Vec<String>,
 ) -> Result<String, (Diagnostic, Redactor)> {
+    let redactor = runtime.redactor();
     let runtime = runtime.clone();
     tokio::task::spawn_blocking(move || runtime.render_help(&PluginOptions::default(), &topics))
         .await
@@ -80,7 +82,7 @@ pub(crate) async fn help(
                     "",
                     "Check daemon health.",
                 ),
-                Redactor::from_env(None),
+                redactor.clone(),
             )
         })?
         .map_err(|failure| {
@@ -89,5 +91,5 @@ pub(crate) async fn help(
                 failure.redactor().clone(),
             )
         })
-        .map(|text| Redactor::from_env(None).redact_str(&text).into_owned())
+        .map(|text| redactor.redact_str(&text).into_owned())
 }

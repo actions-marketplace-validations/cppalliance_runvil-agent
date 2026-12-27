@@ -44,6 +44,53 @@ pub(super) fn isolated_test(name: &str, vars: &[(&str, &str)]) -> bool {
 }
 
 #[tokio::test]
+async fn startup_redaction_precedes_replay_and_is_private_to_each_job() {
+    if !isolated(
+        "startup_redaction_precedes_replay_and_is_private_to_each_job",
+        &[],
+    ) {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let key = "opaque-startup-value";
+    runvil_keys::KeyStore::open_vault_only(dir.path().into())
+        .set("gemini", key)
+        .unwrap();
+    let runtime = SharedRuntime::new()
+        .with_run_credentials(false, Some(dir.path().into()))
+        .start(
+            PluginOptions {
+                no_default: true,
+                ..Default::default()
+            },
+            ModelOptions::default(),
+            Startup::Continuation,
+        )
+        .await
+        .unwrap();
+    let mut request = RunRequest::default();
+    request.model.brave_key = Some("job-only".into());
+    let mut first = runtime.redactor_for(&request);
+    let second = runtime.redactor();
+    first.add_secret("late-value");
+    let input = "opaque-startup-value job-only late-value";
+    assert_eq!(first.redact_str(input), "[REDACTED] [REDACTED] [REDACTED]");
+    assert_eq!(second.redact_str(input), "[REDACTED] job-only late-value");
+    let help = runtime
+        .render_help(&PluginOptions::default(), &[key.into()])
+        .unwrap_err();
+    assert_eq!(help.redactor().redact_str(key), "[REDACTED]");
+    request.journal.journal = Some(dir.path().join(key));
+    request.journal.replay = Some(ReplaySpec {
+        parent_run_id: RunId::from_raw(1),
+        fork_point: ForkPoint::PauseOrEnd,
+    });
+    let failure = runtime.execute(request).await.unwrap_err();
+    assert!(matches!(failure.kind(), HostError::JournalNotFound(_)));
+    assert_eq!(failure.redactor().redact_str(key), "[REDACTED]");
+}
+
+#[tokio::test]
 async fn offline_model_options_require_offline_startup() {
     let plugins = PluginOptions {
         no_default: true,

@@ -219,7 +219,8 @@ impl RunRequest {
         self.model.resolve_credentials(store, no_keyring)
     }
 
-    /// Scrub job metadata and diagnostics with the same configured credentials.
+    /// Scrub standalone diagnostics. For a started application, use
+    /// [`SharedRuntime::redactor_for`] to include its startup credentials.
     #[must_use]
     pub fn redactor(&self) -> Redactor {
         let mut redactor = Redactor::from_env(None);
@@ -523,6 +524,29 @@ pub fn render_help(plugins: &PluginOptions, topics: &[String]) -> Result<String,
 }
 
 impl SharedRuntime {
+    /// Create independent redaction rules for a new operation. Clones of
+    /// this result share later additions only within that operation.
+    #[must_use]
+    pub fn redactor(&self) -> Redactor {
+        let mut redactor = Redactor::from_env(None);
+        self.add_startup_secrets(&mut redactor);
+        redactor
+    }
+
+    /// Include request credentials before exposing even a queued job label.
+    #[must_use]
+    pub fn redactor_for(&self, request: &RunRequest) -> Redactor {
+        let mut redactor = self.redactor();
+        request.model.add_secrets(&mut redactor);
+        redactor
+    }
+
+    fn add_startup_secrets(&self, redactor: &mut Redactor) {
+        if let Some(app) = &self.application {
+            app.add_secrets(redactor);
+        }
+    }
+
     /// Renders documentation from an approved selection without attaching a Host.
     ///
     /// # Errors
@@ -532,7 +556,7 @@ impl SharedRuntime {
         plugins: &PluginOptions,
         topics: &[String],
     ) -> Result<String, HostFailure> {
-        let redactor = Redactor::from_env(None);
+        let redactor = self.redactor();
         self.check_scope()
             .map_err(|error| parse_failure(error, redactor.clone(), String::new(), true))?;
 
@@ -639,11 +663,14 @@ async fn execute_with_hooks(
 }
 
 fn request_redactor(request: &RunRequest, hooks: &SharedHooks) -> Redactor {
-    let mut redactor = hooks
+    let Some(mut redactor) = hooks
         .progress
         .as_ref()
         .and_then(|progress| progress.redactor.clone())
-        .unwrap_or_else(|| Redactor::from_env(None));
+    else {
+        return hooks.runtime.redactor_for(request);
+    };
+    hooks.runtime.add_startup_secrets(&mut redactor);
     request.model.add_secrets(&mut redactor);
     redactor
 }
@@ -718,11 +745,9 @@ async fn prepare_host_and_env(
             .map_err(|error| {
                 parse_failure(error, redactor.clone(), initial_display.clone(), offline)
             })?;
+        hooks.runtime.add_startup_secrets(&mut redactor);
     }
     let app = hooks.runtime.application.as_deref();
-    if let Some(app) = app {
-        app.add_secrets(&mut redactor);
-    }
     if let Err(error) = workspace::resolve(&hooks.runtime, &mut request, &mut archived).await {
         return Err(parse_failure(error, redactor, initial_display, offline));
     }

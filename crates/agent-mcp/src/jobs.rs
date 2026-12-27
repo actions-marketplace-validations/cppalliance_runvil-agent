@@ -307,7 +307,7 @@ impl JobRegistry {
         retry: Option<Retry>,
     ) -> Result<String, AdmissionError> {
         let telemetry = RunProgress::new();
-        let progress = telemetry.for_request(&request);
+        let progress = telemetry.with_redactor(runtime.redactor_for(&request));
         let mut index = self.index();
         if let Some(key) = &retry
             && let Some(id) = index.recover(key)?

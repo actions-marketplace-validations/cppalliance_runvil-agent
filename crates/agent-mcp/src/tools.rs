@@ -58,7 +58,7 @@ impl ToolOutcome {
 
     pub(crate) fn err(code: &str, message: impl Into<String>, fix: &str) -> Self {
         let diag = Diagnostic::new(ExitKind::UsageOrCheck, code, message, "", fix);
-        Self::diagnostic(&diag, &Redactor::from_env(None))
+        Self::diagnostic(&diag, &Redactor::default())
     }
 
     fn invalid(message: String) -> Self {
@@ -147,6 +147,18 @@ impl ToolContext {
     pub(crate) async fn dispatch(
         &self,
         op: &Operation,
+        args: Args,
+        progress: Option<&mpsc::Sender<ProgressFrame>>,
+    ) -> ToolOutcome {
+        // Include validation errors and successful workspace and model responses.
+        let mut outcome = self.dispatch_inner(op, args, progress).await;
+        outcome.payload = self.runtime.redactor().redact_json(&outcome.payload);
+        outcome
+    }
+
+    async fn dispatch_inner(
+        &self,
+        op: &Operation,
         mut args: Args,
         progress: Option<&mpsc::Sender<ProgressFrame>>,
     ) -> ToolOutcome {
@@ -161,7 +173,9 @@ impl ToolContext {
             },
             "models" => self.models(&args).await,
             "check" => self.check(&args).await,
-            "inspect" | "runs" | "export" => recording(op.name, &mut args).await,
+            "inspect" | "runs" | "export" => {
+                recording(op.name, &mut args, &self.runtime.redactor()).await
+            }
             "cancel" => string(&args, "job_id")
                 .and_then(|id| self.jobs.cancel_job(id))
                 .map_or_else(ToolOutcome::missing_job, ToolOutcome::ok),
@@ -332,7 +346,7 @@ impl ToolContext {
                 Err(err) => {
                     return ToolOutcome::diagnostic(
                         &discovery_error(&err),
-                        &Redactor::from_env(None),
+                        &self.runtime.redactor(),
                     );
                 }
             }
@@ -382,22 +396,21 @@ impl From<AdmissionError> for ToolOutcome {
     }
 }
 
-async fn recording(name: &str, args: &mut Args) -> ToolOutcome {
+async fn recording(name: &str, args: &mut Args, redactor: &Redactor) -> ToolOutcome {
     let workdir = string(args, "workdir").map(Path::new);
     let Some(path) = job_journal(args, workdir, None, false) else {
         return ToolOutcome::invalid("Supply the journal path.".into());
     };
     args.insert("journal".into(), json!(path));
-    let redactor = Redactor::from_env(None);
     let response = match name {
-        "runs" => list_runs_json(Some(&path), &redactor)
+        "runs" => list_runs_json(Some(&path), redactor)
             .await
             .map(|runs| json!({"journal":path,"runs":runs})),
-        "export" => export_recording(args, &redactor).await,
-        _ => inspect_recording(args, &redactor).await,
+        "export" => export_recording(args, redactor).await,
+        _ => inspect_recording(args, redactor).await,
     };
     response.map_or_else(
-        |diag| ToolOutcome::diagnostic(&diag, &redactor),
+        |diag| ToolOutcome::diagnostic(&diag, redactor),
         ToolOutcome::ok,
     )
 }
@@ -464,6 +477,7 @@ mod tests {
     #[tokio::test]
     async fn inspect_redacts_opaque_provider_keys() -> Result<(), Box<dyn std::error::Error>> {
         const KEY: &str = "opaque-provider-value";
+        const STORED: &str = "opaque-vault-value";
         // Give only this test process a provider key, never the parallel test runner.
         if std::env::var("OPENAI_API_KEY").as_deref() != Ok(KEY) {
             let child = std::process::Command::new(std::env::current_exe()?)
@@ -471,6 +485,20 @@ mod tests {
                     "--exact",
                     "tools::tests::inspect_redacts_opaque_provider_keys",
                 ])
+                .env_clear()
+                .envs(
+                    [
+                        "PATH",
+                        "SystemRoot",
+                        "TEMP",
+                        "TMP",
+                        "TMPDIR",
+                        "LD_LIBRARY_PATH",
+                        "DYLD_FALLBACK_LIBRARY_PATH",
+                    ]
+                    .into_iter()
+                    .filter_map(|name| std::env::var_os(name).map(|value| (name, value))),
+                )
                 .env("OPENAI_API_KEY", KEY)
                 .output()?;
             assert!(child.status.success(), "{child:?}");
@@ -478,22 +506,35 @@ mod tests {
         }
 
         let dir = tempfile::tempdir()?;
+        let vault = dir.path().join("credentials");
+        CredentialStore::open_vault_only(vault.clone()).set("gemini", STORED)?;
+        let runtime = SharedRuntime::new()
+            .with_run_credentials(false, Some(vault.clone()))
+            .start(
+                agent_host::PluginOptions {
+                    no_default: true,
+                    ..Default::default()
+                },
+                ModelOptions::default(),
+                agent_host::Startup::Continuation,
+            )
+            .await?;
         let prompt = dir.path().join("note.md");
         let journal = dir.path().join("note.db");
         std::fs::write(
             &prompt,
             format!(
                 "---\nname: note\ndescription: Save a note\nrunvil: 0\n---\n\n\
-                 ## Save\n\n```lua\nstore.write('note', 'value: {KEY}')\nreturn 'ok'\n```\n"
+                 ## Save\n\n```lua\nstore.write('note', 'value: {KEY} {STORED}')\nreturn '{STORED}'\n```\n"
             ),
         )?;
         let ctx = ToolContext {
-            runtime: SharedRuntime::new(),
+            runtime,
             workspaces: Arc::default(),
             jobs: JobRegistry::new(),
-            no_keyring: true,
+            no_keyring: false,
             default_search_rps: None,
-            credentials_dir: Some(dir.path().join("credentials")),
+            credentials_dir: Some(vault),
         };
         let mut args = Map::new();
         args.insert("journal".into(), json!(journal));
@@ -503,16 +544,36 @@ mod tests {
             .dispatch(agent_host::operation("run").unwrap(), args.clone(), None)
             .await;
         assert!(!run.is_error, "{run:?}");
+        assert_eq!(run.payload["output"], "[REDACTED]");
 
         args.remove("prompt");
         args.remove("offline");
         args.insert("run_id".into(), json!(1));
         args.insert("read_store".into(), json!("note"));
         let result = ctx
-            .dispatch(agent_host::operation("inspect").unwrap(), args, None)
+            .dispatch(
+                agent_host::operation("inspect").unwrap(),
+                args.clone(),
+                None,
+            )
             .await;
         assert!(!result.is_error, "{result:?}");
-        assert_eq!(result.payload["store_file"]["text"], "value: [REDACTED]");
+        assert_eq!(
+            result.payload["store_file"]["text"],
+            "value: [REDACTED] [REDACTED]"
+        );
+        let destination = dir.path().join(STORED);
+        args.remove("read_store");
+        args.insert("directory".into(), json!(destination));
+        let receipt = ctx
+            .dispatch(agent_host::operation("export").unwrap(), args, None)
+            .await;
+        assert!(!receipt.is_error, "{receipt:?}");
+        assert!(!receipt.payload.to_string().contains(STORED));
+        assert_eq!(
+            std::fs::read_to_string(destination.join("store/0/note"))?,
+            format!("value: {KEY} {STORED}")
+        );
         Ok(())
     }
 

@@ -150,13 +150,13 @@ impl RunProgress {
         }
     }
 
-    /// Share the job's redaction rules while execution is active. Keep the
+    /// Share one job's redaction rules while execution is active. Keep the
     /// original tracker for the completed job so it retains only telemetry.
     #[must_use]
-    pub fn for_request(&self, request: &crate::RunRequest) -> Self {
+    pub fn with_redactor(&self, redactor: Redactor) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
-            redactor: Some(request.redactor()),
+            redactor: Some(redactor),
         }
     }
 

@@ -210,7 +210,7 @@ async fn ordinary_and_embedded_answers_share_redaction_and_recovery_handles() {
     let secret = "unprefixed-test-credential";
     request.model.brave_key = Some(secret.into());
     let telemetry = RunProgress::new();
-    let progress = telemetry.for_request(&request);
+    let progress = telemetry.with_redactor(SharedRuntime::new().redactor_for(&request));
     let mut labels = spec();
     labels.label = format!("{secret}.md");
     let job = registry.index().insert(labels, None, progress.clone());
