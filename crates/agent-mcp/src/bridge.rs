@@ -88,7 +88,7 @@ async fn resolve_target_url(options: &BridgeOptions) -> Result<String, McpError>
     let dir = options.run_dir.clone().unwrap_or_else(run_dir);
     if options.no_autostart {
         let Some((info, _health)) = read_live_daemon(&dir).await? else {
-            return Err(McpError::Config(String::from(
+            return Err(McpError::Unavailable(String::from(
                 "no live `runvil serve` daemon found (start one with `runvil serve` or omit `--no-autostart`)",
             )));
         };

@@ -13,6 +13,30 @@ use tempfile::TempDir;
 use crate::common::{MockOpenAi, bin, isolated_bin};
 
 #[test]
+fn stopped_daemon_is_a_runtime_failure_without_a_receipt_lookup_hint() {
+    let temp = TempDir::new().unwrap();
+    for args in [
+        &[
+            "daemon",
+            "get-job",
+            "--retry-key",
+            "65876797-3782-4f43-a8a7-9f352e871275",
+        ][..],
+        &["mcp", "--no-autostart"],
+    ] {
+        let output = isolated_bin(temp.path())
+            .args(args)
+            .env("RUNVIL_RUN_DIR", temp.path().join("run"))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains("unavailable"), "{message}");
+        assert!(!message.contains("get-job --retry-key"), "{message}");
+    }
+}
+
+#[test]
 fn version_flags_report_the_agent_build() {
     for flag in ["--version", "-V"] {
         let output = bin().arg(flag).output().unwrap();

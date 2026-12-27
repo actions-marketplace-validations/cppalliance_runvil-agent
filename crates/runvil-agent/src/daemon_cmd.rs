@@ -12,7 +12,7 @@ use crate::diagnostics::{Diagnostic, ErrorFormat, ExitKind};
 use crate::{emit_stdout, render_error};
 
 pub(crate) async fn execute(args: DaemonArgs) -> ExitCode {
-    let keyed = args.arguments.contains_key("retry_key");
+    let keyed_submission = args.verb != "get-job" && args.arguments.contains_key("retry_key");
     match agent_mcp::call_daemon(args.verb, args.arguments).await {
         Ok(reply) => emit(&reply, args.json, args.error_format),
         Err(error) => {
@@ -21,7 +21,7 @@ pub(crate) async fn execute(args: DaemonArgs) -> ExitCode {
                     ExitKind::UsageOrCheck,
                     "Check the arguments and that the CLI and daemon support the same operation.",
                 ),
-                _ if keyed => (
+                McpError::ReplyUnavailable { .. } if keyed_submission => (
                     ExitKind::Runtime,
                     "Look up the saved key with `runvil daemon get-job --retry-key KEY`. A miss can be inconclusive.",
                 ),

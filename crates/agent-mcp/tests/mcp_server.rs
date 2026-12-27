@@ -277,6 +277,79 @@ async fn call_tool(
 }
 
 #[tokio::test]
+async fn call_daemon_distinguishes_missing_daemon_from_lost_reply() {
+    use agent_mcp::{McpError, call_daemon};
+    use agent_service::{DaemonInfo, current_build_id};
+
+    if std::env::var_os("RUNVIL_TEST_LOST_REPLY").is_none() {
+        let dir = TempDir::new().expect("isolated run directory");
+        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "call_daemon_distinguishes_missing_daemon_from_lost_reply",
+            ])
+            .env("RUNVIL_TEST_LOST_REPLY", "1")
+            .env("RUNVIL_RUN_DIR", dir.path())
+            .output()
+            .expect("isolated client");
+        assert!(child.status.success(), "{child:?}");
+        return;
+    }
+    let args = json!({"retry_key":"65876797-3782-4f43-a8a7-9f352e871275"});
+    let lookup = || call_daemon("get-job", args.as_object().unwrap().clone());
+    assert!(matches!(lookup().await, Err(McpError::Unavailable(_))));
+
+    let called = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&called);
+    let server = MockHttp::start(move |mut stream| {
+        let Some(request) = read_req(&mut stream) else {
+            return;
+        };
+        let reply = if request.starts_with("GET /health ") {
+            json!({"status":"ok","pid":std::process::id(),"version":"test",
+                "build_id":current_build_id(),"active_jobs":0,"uptime_secs":0})
+        } else {
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            match body["method"].as_str() {
+                Some("initialize") => json!({"jsonrpc":"2.0","id":body["id"],"result":{
+                    "protocolVersion":LEGACY,"capabilities":{"tools":{}},
+                    "serverInfo":{"name":"fixture","version":"1"}
+                }}),
+                Some("tools/call") => {
+                    seen.store(true, Ordering::SeqCst);
+                    return;
+                }
+                _ => {
+                    let _ = stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n");
+                    return;
+                }
+            }
+        };
+        let _ = stream.write_all(&http_ok("application/json", &reply.to_string()));
+    });
+    agent_service::write_daemon_file(
+        &agent_service::run_dir(),
+        &DaemonInfo {
+            port: server.addr.port(),
+            pid: std::process::id(),
+            token: "fixture".into(),
+            version: "test".into(),
+            build_id: current_build_id(),
+            started_at: "1700000000".into(),
+        },
+    )
+    .expect("discovery file");
+    let error = tokio::time::timeout(Duration::from_secs(10), lookup())
+        .await
+        .expect("lookup deadline")
+        .unwrap_err();
+    server.stop();
+    assert!(called.load(Ordering::SeqCst), "{error:?}");
+    assert!(matches!(error, McpError::ReplyUnavailable { tool, .. } if tool == "runvil_get_job"));
+}
+
+#[tokio::test]
 async fn discovery_writes_rfc3339_and_accepts_legacy_epoch_seconds() {
     use time::OffsetDateTime;
     use time::format_description::well_known::Rfc3339;

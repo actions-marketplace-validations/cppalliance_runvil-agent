@@ -1,7 +1,6 @@
 //! One ordinary tool call per shell invocation. A dropped reply is not a
 //! reason to run a prompt, export files, or request cancellation again.
 
-use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,8 +22,9 @@ use crate::McpError;
 ///
 /// # Errors
 /// Returns an error on invalid arguments, missing daemon state, incompatible
-/// discovery or protocol failure. If the reply is lost, recover a submission
-/// with `get-job` and its saved `retry_key` before considering another run.
+/// discovery or protocol failure. Only [`McpError::ReplyUnavailable`] can
+/// indicate a submitted job. Look up a keyed submission with `get-job`
+/// before considering another run.
 pub async fn call_daemon(verb: &str, arguments: JsonObject) -> Result<CallToolResult, McpError> {
     let op = agent_host::operation(verb)
         .ok_or_else(|| McpError::Config(format!("Unknown daemon command: {verb}")))?;
@@ -40,7 +40,7 @@ pub async fn call_daemon(verb: &str, arguments: JsonObject) -> Result<CallToolRe
         .reinit_on_expired_session(false);
     config.retry_config = Arc::new(NeverRetry::default());
     let transport = StreamableHttpClientTransport::with_client(http, config);
-    let mut client = ().serve(transport).await.map_err(io::Error::other)?;
+    let mut client = ().serve(transport).await.map_err(|e| McpError::Unavailable(e.to_string()))?;
     let result = submit(client.peer(), op, arguments, verify).await;
     // Session cleanup cannot change a job's outcome or invalidate its receipt.
     let _ = client.close_with_timeout(Duration::from_secs(2)).await;
@@ -60,10 +60,10 @@ async fn discover(existing: bool) -> Result<(DaemonInfo, bool), McpError> {
         return Ok((info, verify));
     }
     if existing {
-        return Err(io::Error::other(
-            "The daemon holding this handle is unavailable. A lost job's outcome may be unknown.",
-        )
-        .into());
+        return Err(McpError::Unavailable(
+            "The daemon holding this handle is unavailable. A lost job's outcome may be unknown."
+                .into(),
+        ));
     }
     let info = agent_service::ensure_running(&ServiceConfig::default()).await?;
     let verify = info.build_id != build;
@@ -77,9 +77,12 @@ async fn submit(
     verify: bool,
 ) -> Result<CallToolResult, McpError> {
     if verify {
-        let tools = peer.list_all_tools().await.map_err(io::Error::other)?;
+        let tools = peer
+            .list_all_tools()
+            .await
+            .map_err(|e| McpError::Unavailable(e.to_string()))?;
         if !matches_catalog(op, &tools) {
-            return Err(McpError::Config(format!(
+            return Err(McpError::Unavailable(format!(
                 "The running daemon advertises a different interface for {}. \
                  Nothing was submitted. Use a matching CLI or finish existing jobs before upgrading.",
                 op.tool_name()
@@ -89,9 +92,12 @@ async fn submit(
     // Peer::call_tool sends exactly once. RunningService::call_tool can
     // automatically submit further rounds on input_required.
     let params = CallToolRequestParams::new(op.tool_name()).with_arguments(arguments);
-    peer.call_tool(params).await.map_err(|error| {
-        io::Error::other(format!("{} reply unavailable: {error}", op.tool_name())).into()
-    })
+    peer.call_tool(params)
+        .await
+        .map_err(|error| McpError::ReplyUnavailable {
+            tool: op.tool_name(),
+            detail: error.to_string(),
+        })
 }
 
 fn matches_catalog(op: &Operation, tools: &[Tool]) -> bool {

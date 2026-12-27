@@ -229,19 +229,19 @@ fn map_mcp_error(error: &McpError) -> Diagnostic {
             "Verify `--url`, `--port`, and `--search-rps`, or start the daemon with `runvil serve`.",
         ),
         McpError::Service(err) => map_service_error(err),
-        McpError::Http(err) => Diagnostic::new(
-            ExitKind::Provider,
-            "mcp.transport",
-            err.to_string(),
-            "Failed to communicate with the local Runvil MCP daemon.",
-            "Check `runvil service status` or restart the daemon with `runvil service start`.",
-        ),
         McpError::Io(err) => Diagnostic::new(
             ExitKind::Runtime,
             "mcp.io_error",
             err.to_string(),
             "Local MCP socket or stdio I/O failed.",
             "Verify the loopback port is free (`--port <PORT>`) and retry.",
+        ),
+        _ => Diagnostic::new(
+            ExitKind::Runtime,
+            "mcp.transport",
+            error.to_string(),
+            "Failed to communicate with the local Runvil MCP daemon.",
+            "Check `runvil service status` or restart the daemon with `runvil service start`.",
         ),
     }
 }

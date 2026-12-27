@@ -203,7 +203,7 @@ pub async fn start_server(options: ServeOptions) -> Result<ServerHandle, McpErro
                 agent_host::Startup::Live,
             )
             .await
-            .map_err(|e| McpError::Config(e.message))?,
+            .map_err(|e| McpError::Unavailable(e.message))?,
         workspaces: Arc::default(),
         jobs: JobRegistry::new(),
         no_keyring: options.no_keyring,
