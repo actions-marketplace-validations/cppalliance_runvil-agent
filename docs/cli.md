@@ -1,97 +1,58 @@
-# `runvil` Command-Line Reference
+## Run a prompt
 
-Use `runvil --version` or `runvil -V` to check the Agent version and UTC build time. MCP clients can read both in `serverInfo.version` and the `runvil_doc` tool description.
+Use `runvil doc quickstart` to write `hello.md`. Choose where to execute it:
 
-## Choosing a prompt
+- Local shell: `runvil hello.md --input Ada --offline` prints **Hello, Ada!**. `runvil run hello.md` is the explicit verb for a live run.
+- Shared daemon: `runvil daemon run hello.md --input Ada --offline`.
+- Editor or other MCP client: `runvil_run({"prompt":"hello.md","input":"Ada","offline":true})`. Give paths the daemon can read. For editor setup see `runvil doc mcp-server`.
 
-Run a standalone file by path. Use `runvil -` for one complete UTF-8 document on stdin. Supply input separately from stdin in that case. MCP clients pass `prompt` or `source` to check and run. Inline source has no implicit filesystem lookup.
+To check syntax, includes, Plugins and supplied input **without execution**, use `runvil hello.md --check --error-format json`, `runvil daemon check hello.md` or `runvil_check({"prompt":"hello.md"})`. Every linked prompt needs `runvil: 0`. Checking is optional. `--offline` blocks live inference, Brave search and outbound MCP calls but still executes Lua, tools and file writes.
 
-Use `runvil --workspace DIR main.md` for a directory of Markdown prompts and an optional `runvil.toml`. The separate `--workdir DIR` mounts project files for this run. Run `runvil doc workspaces` for a two-file example, file permissions, model defaults and the complete MCP workflow. A child always inherits the same role bindings. The largest required context for each role applies throughout the linked graph.
+### Files and arguments
 
-## Subcommands
+- Use `runvil -` for one complete UTF-8 document on stdin. For MCP check or run, send its text as `source` instead of `prompt`. Inline Markdown gets no implicit file lookup.
+- `--input` takes a JSON object or text for the sole string parameter or `text`. Use `--input-file PATH` instead for a UTF-8 JSON object, or `--input-file -` if stdin is free. `-o, --output PATH` writes the result atomically instead of printing it.
+- For standalone includes, repeat `--include-dir DIR` (alias `--prompts-dir`) to add search paths between the prompt directory and `RUNVIL_INCLUDE_DIRS`.
+- `runvil --workspace DIR main.md` selects a prompt by name from a directory. Use `runvil daemon open DIR` to reuse a snapshot, then `runvil daemon run main.md --workspace-id WORKSPACE_ID --offline`. See `runvil doc workspaces` for file grants and how to refresh after edits.
+- `--workdir DIR` separately mounts project files at `/` for tools instead of using memory. Lua `store` stays separate. Repeat disk grants when replaying.
 
-```text
-runvil [run] <PROMPT_FILE|-> [OPTIONS]
-runvil [run] --workspace DIR <PROMPT_NAME> [OPTIONS]
-runvil <replay|step|continue> <RUN_ID> [PROMPT_FILE] [OPTIONS]
-runvil runs [--journal <PATH>] [--json]
-runvil inspect <RUN_ID> [INSPECT_OPTIONS]
-runvil <login|auth|models|serve|mcp|service> --help
-runvil --help-model
-runvil doc [TOPIC...] [PLUGIN_OPTIONS]
-```
+### Find a command or topic
 
-`runvil doc` lists installed topics. `--help-model` adds a worked example. Request `all`, `cli`, `engine`, a Pack (`std` or `runvil/std`) or one tool (`std/read`). Combine topics: `runvil doc engine/language engine/models`.
+`runvil doc` lists the installed topics. `runvil --help-model` adds a worked prompt. Combine topics with `runvil doc engine/language engine/models`. Request a Pack (`std` or `runvil/std`), one tool (`std/read`), an option (`until_before`) or a task (`debug`). Use `all` for the manual.
 
-## Inspect a recording or run it again
+`runvil doc replay`, `runvil_doc({"topics":["runvil_replay"]})` and `runvil://docs/replay` show the same examples and daemon arguments on matching builds. `runvil daemon doc replay` queries the connected daemon. If a Pack owns a keyword, add `agent/` as in `agent/replay`. For local flags use `runvil help replay`. Check the local version and build time with `runvil --version` or `-V`.
 
-`runs` and `inspect` need only the read-only journal. Repeat custom paths:
+## Background jobs
+
+For longer work use `runvil daemon run hello.md --offline --wait-seconds 0` and keep the returned handle. `runvil daemon get-job JOB_ID --wait-seconds 25` waits up to 25 seconds. `runvil daemon cancel JOB_ID` requests cancellation. Check again to confirm the outcome. `--wait-seconds` limits the wait, `--timeout-seconds` limits execution. Local `--timeout SECONDS` requests cancellation; cleanup can take longer.
+
+For lost replies generate and save a private random UUID **before** submission, pass it as `--retry-key KEY`, then recover with `runvil daemon get-job --retry-key KEY` or `runvil_get_job({"retry_key":"KEY"})`. A match confirms admission. A miss after eviction or restart leaves the outcome unknown. Check recordings and side effects before repeating work. See `runvil doc jobs`.
+
+## Record, inspect and replay
+
+Use the returned IDs and paths. The daemon requires an explicit journal for `runs`, `inspect`, `replay` and `export`. Local commands default to `RUNVIL_JOURNAL`, then `.runvil/journal.db` when recording is required. An ordinary run records only when configured or requested. A `:memory:` journal lasts one execution.
 
 ```sh
+runvil hello.md --input Ada --offline --journal runs.db --stop-after Prepare
 runvil runs --journal runs.db
-runvil inspect 1 --journal runs.db --manifest --json
-runvil inspect 1 --journal runs.db --source report.md
-runvil inspect 1 --journal runs.db --rounds --tail 3
-runvil inspect 1 --journal runs.db --details --from-seq 10 --limit 5
+runvil inspect 1 --journal runs.db --manifest --rounds --tail 3 --json
+runvil inspect 1 --journal runs.db --source hello.md
+runvil inspect 1 --journal runs.db --details --from-seq 0 --limit 5
+# Edit Greet in hello.md before this command:
+runvil replay 1 --journal runs.db --prompt hello.md --until-after Prepare --offline
 ```
 
-`replay`, `continue` and `step` **fork a child run** in a writable journal. Lua restarts, rebuilds stores and checks requests and events against the recorded prefix. Mismatches stop replay. The child reuses recorded answers through the cutoff, then runs live.
+Use `run.paused_at_seq` as `--at N` to exclude cleanup. At 16 you see records 0 through 15. For failures, use `facts.run_id` and `facts.journal` from JSON diagnostics. `run.result` precedes any output write failure.
 
-- Omit the prompt to reuse archived sources and input. Replay requires a complete setup and prefix, even for inspectable older journals.
-- Pass `--prompt report.md` or a positional file to replace the entire graph, including in-place edits.
-- If `fast` used A yesterday and uses B today, replay returns A’s saved replies. The first new `fast` request goes to B. New requests can send earlier messages and tool results to the current provider. To repeat **all** work, including writes, use `--until-record 0`.
-- Replay checks the requested role, settings, messages and tools. It reproduces earlier selection failures and compaction decisions. A prompt that explicitly reads `models.available()` sees the current local catalog, empty when unavailable. A prompt that branches on model details can therefore diverge.
+Replay forks a child in a writable journal. Omit `--prompt` to reuse archived sources and input. Supply it even for in-place edits. Lua restarts and checks the recorded prefix. Mismatches stop replay. The default cutoff is the parent's clean pause or end. `--until-record 0` repeats **all** work, including writes. Local shortcuts `runvil continue 1`, `runvil step 1` and `runvil step 1 --effect` continue, step a section or step an effect. Repeat custom journal paths and follow each child ID. See `runvil doc replay` for named stops and task filters.
 
-Resupply trusted Plugins for setup and preludes. Replay skips discovery, inference, renders and tool calls, restoring successful memory filesystem writes. After skipping an external Plugin call or render, Agent blocks live calls and renders across that Plugin's Packs because private state may differ. Bundled Plugins support continuation.
+Replay requires a complete setup and prefix. Resupply trusted Plugins for setup and preludes. Recorded replies restore memory filesystem writes. After skipping an external Plugin call or render, Agent blocks live calls and renders across that Plugin's Packs because private state may differ. Bundled Plugins support continuation.
 
-An unanswered request at the cutoff can run live. New calls use current model and role settings, credentials and search service. A provider can reject incompatible conversation data, such as a signed turn from another service. `--offline` permits recorded answers, tools and writes. Repeat `--workdir` for live access to disk as it is now.
-
-## Debug a prompt in stages
-
-Suppose Prepare reads input, Format saves a draft and Publish writes it. Use a scratch directory, your IDs and the pause's `run.paused_at_seq` (here 16).
-
-```sh
-runvil report.md --input hi --check --error-format json
-runvil report.md --input hi --offline --workdir . --stop-after Prepare
-runvil step 1 --offline --workdir .
-runvil inspect 2 --json
-runvil inspect 2 --at 16 --store --events --effects
-runvil continue 2 --offline --workdir .
-```
-
-Follow each child ID. The default cutoff is the parent's clean pause or end. `step` stops after the next live section; `step 2 --effect` targets the next live answer except renders and drops.
-
-`--at 16` shows records 0 through 15, excluding later cleanup. Inspection can look inside calls. Breakpoints wait for safety across all tasks, even with `--task`. Unsafe cutoffs suggest alternatives. Check which writes would repeat.
-
-After editing Format, replace `continue 2` with:
-
-```sh
-runvil replay 2 --prompt report.md --until-before Format --offline --workdir .
-```
-
-For failures, use `facts.run_id` and `facts.journal` from JSON diagnostics. `run.result` precedes any `--output` write failure.
-
-## Prompt, Input, Output, and Execution Flags (`run`, `replay`, `step`, `continue`)
-
-| Flag | Meaning |
-|---|---|
-| `<PROMPT_FILE>`, `--prompt <PATH>` | Entry `.md` file. |
-| `--input <TEXT>` | JSON object or text for the sole string parameter or `text`. |
-| `--input-file <PATH>` | Instead supply a UTF-8 JSON object from file or `-` (stdin). |
-| `-o, --output <PATH>` | Atomic file output instead of stdout. |
-| `--include-dir`, `--prompts-dir` | Repeatable paths between prompt directory and `RUNVIL_INCLUDE_DIRS`. |
-| `--workdir <DIR>` | Mount as `/` instead of isolated memory. Lua `store` stays separate. |
-| `--check` | `run` only. Offline validation of prompts, Plugins and supplied input before execution or journaling. Every linked prompt including the entry needs `runvil: 0`. |
-| `--offline` | Disable live inference, Brave search and outbound MCP calls. Fresh runs get an empty catalog. |
-| `--model <NAME>` | Override `RUNVIL_MODEL` and stored `default` with `endpoint/model`. |
-| `--role <ROLE=MODEL>` | Repeatable, e.g. `--role strong=anthropic/claude-opus-4-6`. |
-| `--no-keyring` | Use flags and environment only. |
-| `--timeout <SECONDS>` | Request cancellation. Cleanup can take longer. |
-| `--error-format <text\|json>` | Stderr diagnostics (default `text`). |
+If `fast` used A yesterday and uses B today, replay returns A's saved replies. New calls, including unanswered requests at the cutoff, use current settings and can send earlier messages and tool results to B. Providers may reject incompatible conversation data. `models.available()` sees today's local catalog, so branching on model details can diverge.
 
 ## Model Routing, Role Bindings, and `runvil models`
 
-Run `runvil models --provider gemini` for live IDs. Bind `--model gemini/gemini-2.5-flash` directly. Roles can mix providers and share pacing per host and key. In `openrouter/google/model`, `openrouter` selects the endpoint and `google/model` names the model.
+Run `runvil models --provider gemini` for live IDs. Bind `--model gemini/gemini-2.5-flash` directly or repeat `--role <ROLE=MODEL>`. Roles can mix providers and share pacing per host and key. In `openrouter/google/model`, `openrouter` selects the endpoint and `google/model` names the model.
 
 For a fresh live run, supply `--model`, set `RUNVIL_MODEL`, or bind at least one role on the command line or in the credential store. An explicit `--role default=...` takes precedence over `--model`. A key alone leaves the model unspecified and returns `provider.config` (exit 3). Use `--offline` for model-free prompts.
 
@@ -176,47 +137,29 @@ The default hybrid mode uses CPU inference. Agent looks for ONNX Runtime in `run
 
 Starting a daemon or a fresh online run starts background verification and, if needed, a resumable download of the model and tokenizer (about 35 MB). Semantic and hybrid searches wait for size and SHA-256 verification. Lexical search can proceed immediately. `--offline` requires a preinstalled cache for live semantic work. Check, help and recorded playback never initiate a download. See [runtime setup](https://github.com/cppalliance/runvil-plugin-rag/blob/master/NATIVE.md) for preinstallation. Use `rag.create("sources", {method="lexical"})` to work without either asset.
 
-## Plugins, Web Search, Journal, and Inspection
+## Plugins, Web Search and MCP
 
-Install only trusted native Plugins. Every loaded Plugin can read the complete startup credentials. A directory of prompts never supplies libraries. Configure trusted locations at launch. MCP calls cannot add Plugin paths or change the daemon keyring policy.
+Install only trusted native Plugins. Every loaded Plugin can read the complete startup credentials. Configure trusted locations at launch. A prompt directory cannot supply libraries. The daemon controls Plugin paths and keyring policy.
 
-The outbound `mcp` Plugin reads enabled servers from the keystore configured through the `runvil auth` **MCP Servers** tab (and **MCP Registry** search tab). Setting `RUNVIL_MCP_CONFIG` selects that JSON file alone instead of keystore entries, even with `--no-keyring`. Automatic `~/.runvil/mcp.json` loading is removed; point `RUNVIL_MCP_CONFIG` at an existing file to keep using it, or add servers in `runvil auth`. A running daemon snapshots MCP settings at startup, so restart it after editing or toggling servers. If a workspace `runvil.toml` explicitly lists a disabled server in `[mcp].servers`, opening that workspace fails until the server is re-enabled or removed from `runvil.toml`. This is separate from clients connecting to Agent. For example, an explicit `RUNVIL_MCP_CONFIG` file configures a local server and an HTTP server as follows.
+- Repeat `--plugins-dir DIR` for search directories. `--plugin PATH` gives an explicit allowlist replacing defaults and built-ins. Use `--no-user-plugins`, `--no-system-plugins` or `--no-default-plugins` to disable scanning. `--no-keyring` uses flags and environment for credentials.
+- Direct Web searches share pacing per Brave key, including retries. `--search-rps RPS` overrides `RUNVIL_SEARCH_RPS` (default 1, positive finite). Changing root or rate preserves pending waits. Keys resolve from `--brave-key KEY`, `BRAVE_API_KEY`, then saved credentials. The current rate also applies to live searches during replay. Restart the daemon after settings changes once outstanding jobs finish.
+- **Connect an editor to Runvil**: `runvil mcp` bridges stdio to the loopback daemon. `runvil serve` runs it in the foreground. `runvil service install` installs a login service. Request `mcp-server` for client configuration and service management.
+- **Call servers from Lua**: use `runvil auth` > **MCP Servers** > **Execution limits** for timeouts, concurrency, queue capacity and result size. Or set `RUNVIL_MCP_CONFIG` to a JSON file. Request `mcp-client` for defaults, configuration and private `RUNVIL_MCP_TASK_DIR` storage for `mcp/start_task` and `mcp/resume_task`. Request `mcp` for the Lua API.
 
-```json
-{"mcpServers":{"notes":{"command":"notes-server","args":["--stdio"]},"issues":{"url":"https://example.org/mcp","headers":{"Authorization":"Bearer ${env:ISSUES_TOKEN}"}}}}
-```
+## Inspect or export a recording
 
-Use a direct executable, optional literal arguments, an optional fixed `cwd` and explicit `env` entries. Do not use shell command lines. The process receives only the configured environment. Connections and server state are shared by workspaces in this application. Use `runvil doc mcp` for the prelude.
-
-In **MCP Servers**, expand **Execution limits** on an HTTP or stdio server. Set startup and call timeouts in seconds, maximum concurrent calls, queue capacity and maximum result size in bytes. Leave a field blank for its default. A queue requires a concurrent call limit. With that limit set, a blank or zero queue rejects excess calls before sending them. A result size limit applies after dispatch, so a failed call may already have changed remote state. Save the server, then start a new CLI process or restart the daemon. **Reset to defaults** takes effect after saving.
-
-When pasting a server definition, put `startupTimeout`, `callTimeout`, `maxConcurrentCalls`, `queueCapacity` and `maxResultBytes` alongside `url` or `command`. Pasting a definition without these fields keeps the server's existing limits. Supplying any of them replaces the set of overrides. For example, `{"notes":{"url":"https://example.org/mcp","maxConcurrentCalls":2,"queueCapacity":0}}` lets two operations run at once and rejects a third while both are active.
-
-To pick up a pending outbound MCP job in another run, set `RUNVIL_MCP_TASK_DIR` to a dedicated absolute path before launching Agent. Choose a private directory outside all mounted workdirs, with a trusted parent. Agent can create the last directory. Use mode 0700 on Unix or private inherited permissions on Windows. The directory contains both the encryption key and encrypted receipts. Use a separate directory and Agent process for each trusted user. Clients sharing a daemon share its authority. This opt-in also works with file configuration and the keyring disabled.
-
-Use the Lua helper `mcp/start_task` once. It returns an immediate answer or a local `reference`. Pass that reference to `mcp/resume_task` in a fresh run in the same workspace or standalone mode. A polling timeout lets you resume again. A terminal reply consumes the reference. Recovery checks the current selection, endpoint, credentials and tool schema. It resumes the remote job, not the interrupted Lua run. If submission ended before you received a reference, check remote state before starting another job. See `runvil doc mcp` for examples and expiry.
-
-| Flag / Subcommand | Meaning |
-|---|---|
-| `--brave-key KEY`, `--search-rps RPS` | Direct search key and positive finite requests per second. |
-| `--plugins-dir DIR`, `--plugin PATH` | Repeatable search directory or allowlist file replacing defaults and built-ins. |
-| `--no-user-plugins`, `--no-system-plugins`, `--no-default-plugins` | Disable user, system or all defaults. |
-| `--journal PATH` | Record in SQLite. Overrides `RUNVIL_JOURNAL`. Breakpoints, dumps and replay default to `.runvil/journal.db`; ordinary runs default to unrecorded. |
-| `--stop-before SECTION`, `--stop-after SECTION`, `--step-section`, `--step-effect` | One live breakpoint, optionally restricted by `--task ID`. |
-| `--until-before SECTION`, `--until-after SECTION`, `--until-record N` | Replay to a section (`--until-task ID`, `--occurrence N` starting at 1) or reuse the first N records. |
-| `--dump-store DIR` | Export unredacted `store/<chain>/` and `vfs/` files. Also on `inspect`. |
-| `--trace [PATH]` | Redacted JSONL to file or stderr (omitted or `-`). `model_origin` shows only the scheme, host and port of the first model route. |
-
-### Inspection options
+Use `runvil doc inspect` for all selectors. Combine them, for example `runvil_inspect({"journal":"runs.db","run_id":1,"manifest":true,"rounds":true,"tail":3})`. For a live or retained job, use `get-job` instead.
 
 - `--manifest` shows saved setup, workspace permissions and prepared Plugins. `--sources` previews prompts; `--source NAME` selects from `source_index`.
 - `--rounds --json` pairs each request with `attribution` when an answer is in view. It shows the configured provider, requested model, status and the model name reported by the service when available. These labels help explain a result. The provider may change the implementation behind a name. A copied request can have a different provider on its answer if the cutoff came between them.
 - `--rounds --json` shows tools and `request.binding`. `--details --json` pairs payloads with typed details. Model answers contain the ordered output the prompt received, including tool calls and the data needed to continue the conversation. Live previews and network debugging copies stay outside the journal. In recordings with reasoning controls, `payload.Chat` stores requested `effort` and `thinking_budget` alongside resolved `effective` settings. Compare `detail.Chat.binding.requested_options` with resolved `options` and the role constraint `required_thinking`. Older journals may omit these fields.
 - For either view use `--from-seq N` (inclusive) and `--limit N` or `--tail N` (default 50, maximum 200). `--max-bytes N` bounds previews per field or payload (default 32768).
 - `--usage`, `--top N`, `--diff RUN_ID`: section totals, costly calls and same-journal comparisons. `--events`, `--effects`: events and compact requests/answers. Filter with `--task ID` or `--at N` (exclusive).
-- `--store`, `--vfs`: known UTF-8 files at finish or pause. `--at` rebuilds confirmed changes. Appending to unknown content can populate `manifest.vfs_unavailable`.
+- `--store`, `--vfs` show known files at finish or pause. Use `read_store` or `read_vfs` for one file instead. `--at` rebuilds confirmed changes. Appending to unknown content can populate `manifest.vfs_unavailable`.
 
-Protect journals, side files and exports. Sources, messages, tools and debug data can expose secrets beyond display redaction.
+`runvil daemon export 1 snapshot --journal runs.db` or `runvil_export({"journal":"runs.db","run_id":1,"directory":"snapshot"})` writes **unredacted** files under `store/<chain>/` and `vfs/`. Local `--dump-store DIR` is a shortcut, including on `inspect`. A failure can leave partial output. Check the destination before retrying. Protect journals, side files and exports. Sources, messages, tools and debug data can expose secrets beyond display redaction.
+
+Use `--trace PATH` to write redacted JSONL while running. Locally `--trace` or `--trace -` streams to stderr. `model_origin` shows only the scheme, host and port of the first model route.
 
 ### Close and copy a journal
 
@@ -224,38 +167,7 @@ Let cancellation finish. After interruption keep the database, `-wal` and `-shm`
 
 `journal checkpoint pending` or `facts.checkpoint_pending` means committed data may still be in the WAL. End old reads, then retry `Journal::checkpoint` or `PRAGMA main.wal_checkpoint(TRUNCATE)` on the original. Copy the main file alone only after success (`0, 0, 0`) with writers idle. For live journals use SQLite's backup API. Verify with `runs` and `inspect`.
 
-## MCP Server, `stdio` Bridge, and OS Service (`serve`, `mcp`, `service`)
-
-`runvil serve` runs a foreground loopback daemon (`/mcp`, `/health`, `~/.runvil/run/daemon.json`). `runvil mcp` bridges stdio and discovers or starts it (`--url`, `--no-autostart`). Both take `--idle-timeout SECONDS`, `--port PORT`, `--search-rps RPS` and `--no-keyring`.
-
-`runvil service install` accepts `--port`, `--search-rps` and `--no-keyring`, registers and starts a login service and prints client config. Use `service status`, `start`, `stop` or `uninstall`. Service commands accept `--json`.
-
-CLI and MCP direct Web searches share pacing per Brave key including retries. The current search rate applies to new searches during replay too. Flags override `RUNVIL_SEARCH_RPS`, which defaults to 1 request per second. Changing root or rate preserves pending waits. Keys resolve from flags, `BRAVE_API_KEY`, then saved credentials. Trusted Plugins receiving the resource can read it. The daemon snapshots the rate, credentials and role defaults at startup. Restart it to pick up changes.
-
-Choose one `.cursor/mcp.json` configuration:
-
-- **Always-on OS service (HTTP URL, 1 process total):**
-  ```json
-  { "mcpServers": { "runvil": { "url": "http://127.0.0.1:8190/mcp" } } }
-  ```
-- **On-demand auto-start (`stdio` bridge):**
-  ```json
-  { "mcpServers": { "runvil": { "command": "runvil", "args": ["mcp"] } } }
-  ```
-
-### Author and debug with MCP
-
-For a collection, read `runvil://docs/workspaces`. Create files with your editor, then call `runvil_open` with `directory`. Query the returned `workspace` with `runvil_get_workspace` for prompt names and properties. Pass that ID with `prompt` for check, run and replay. A closed, expired or foreign ID fails. Open again after edits. Use `runvil_close` to release a handle. Admitted jobs retain the old collection.
-
-1. Call `runvil_doc` for the index, then pass `{"topics":["engine/models"]}` or read `runvil://docs/engine/models`. Try `runvil://docs/model-card`, `runvil_models` and `runvil_check`.
-2. For `runvil_run`, pass `model` as `endpoint/model`, supply `roles`, use the daemon's configured bindings or set `offline: true`. Set `journal` to record. Required journals default to `RUNVIL_JOURNAL`, then workdir, prompt parent or daemon run directory. `:memory:` lasts one execution. Separate concurrent writers.
-3. `wait_seconds: 0` returns immediately (default 25, max 120). Jobs survive disconnects. Poll `runvil_inspect` by `job_id`, even after `runvil_cancel`. Check `warnings` before shutdown.
-4. Inspect by `journal` and `run_id`. Set `at` to `pause_seq` and choose `view`: `summary`, `usage`, `events`, `effects`, `manifest`, `sources`, `rounds` or `details`. Select with `source`, `tail`, `read_store` or `read_vfs`.
-5. `runvil_replay` takes edits via `prompt` and cutoffs `until_before`, `until_after` or `until_seq` (0 repeats everything). `runvil_step` and `runvil_continue` fork at pause or end. Repeat `workdir` for disk access.
-
-Resources include `runvil://docs/index`, `runvil://docs/{topic}` and `runvil://models/roles`. The server also supports MCP `tasks/get`, `tasks/result`, `tasks/cancel` and `tasks/list`.
-
 ## Environment Variables & Exit Codes
 
 - `RUNVIL_MODEL`, `BRAVE_API_KEY`, `RUNVIL_SEARCH_RPS`, `BRAVE_SEARCH_BASE_URL`, `<PROVIDER>_BASE_URL`, `RUNVIL_CREDENTIALS_DIR`, `RUNVIL_JOURNAL`, `RUNVIL_INCLUDE_DIRS`, `RUNVIL_SERVE_PORT`, `RUNVIL_RUN_DIR`.
-- Exit codes: `0` success/paused, `1` runtime error, `2` CLI usage/parse/`--check` failure, `3` provider auth/config/transport failure, `4` timeout or signal cancel, `5` plugin load failure.
+- `--error-format json` gives structured diagnostics on stderr; the default is text. Exit codes: 0 success or pause, 1 runtime error, 2 usage, parse or check failure, 3 provider auth, configuration or transport failure, 4 timeout or cancellation, 5 Plugin load failure. A successful submission can still be pending. Follow its job handle.

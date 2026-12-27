@@ -1,6 +1,6 @@
 # Runvil help evaluation
 
-**Paused after round 26.** The tested release is Agent `9de2215` on `help-evaluation`, with Core `13868c19`. All reproduced tool bugs have fixes. The manual uses 23,015 tokens against a 30,000-token soft ceiling. The reader trials tested model performance. Human readability still needs direct feedback.
+**Round 27** tested the unified daemon CLI and MCP catalog. See [the reader trials](#round-27---find-an-operation-and-recover-its-result) for the current measurements. The release results through round 26 below cover Agent `9de2215` with Core `13868c19`. The reader trials tested model performance. Human readability still needs direct feedback.
 
 ### Final verification
 
@@ -10,7 +10,7 @@
 
 ## How to resume the evaluations
 
-When evaluations resume, start with round 27. Read the current results and open bugs below. The goal is to help a fresh model read, write and debug prompts quickly while keeping the prose readable for people. Favor a focused lookup and a working example. Keep related rules together and avoid adding a topic for every small question.
+When evaluations resume, start with round 28. Read the current results and open bugs below. The goal is to help a fresh model read, write and debug prompts quickly while keeping the prose readable for people. Favor a focused lookup and a working example. Keep related rules together and avoid adding a topic for every small question.
 
 ### Start from the tested build
 
@@ -571,3 +571,17 @@ An independent third reader distinguished an object containing null, a null fiel
 One reader per version diagnosed the two prompts before looking at the input. The first used the error tags to work around the repeated word "missing" and found the syntax advice distracting. The second found both suggestions appropriate. Both changed only the JSON file.
 
 Four Core tests and the Agent regression test failed before the changes. The corrected messages passed in both CLI and MCP. Rendering the entire object kept its null field. An offline fallback in `var` handled both null and missing input and preserved false and a supplied string. Each Rust change had a fresh implementer and a separate fresh reviewer. Core passed 3,868 tests with 27 skipped. Agent passed 109 tests.
+
+## Round 27 - Find an operation and recover its result
+
+Fresh readers used the built executable, isolated local daemons and offline greeting prompts. They could use command help, MCP discovery, the help tool and resources. They received the task without implementation files or earlier readers' answers.
+
+**Baseline.** Eight of ten MCP guesses failed: debug, replay, step, inspect, jobs, background, server and client. The two hits were cli and mcp. The latter described calling other servers from Lua, which left editor setup hard to find. The CLI accepted `help replay` but rejected `doc replay` and the advertised `doc runvil/cli`.
+
+**First candidate.** A CLI reader validated a prompt, paused, inspected a saved name at the cutoff and got "Welcome, Ada!" from the edited child. A concurrent inspection and replay produced one `journal.open_failed`; replay succeeded alone. The cause remains unconfirmed. A legacy stdio reader deliberately discarded the first receipt, reconnected and retrieved the original output by saved key. A modern HTTP reader completed one native task and one ordinary job but initially missed the routing header for resource reads and task polling.
+
+**Revision and retest.** Added the HTTP metadata example, distinguished a completed request from a completed job and made the pause cutoff explicit. A new HTTP reader polled and canceled a native task, then switched to ordinary tools on the next request and retrieved the result without header retries. A second stdio reader recovered a lost reply from a separate CLI process and confirmed one recording. A CLI reader replayed an edit and stepped one section in a new child. The remaining misses were workflow words in command help and phrases such as "lost reply".
+
+**Keyword retest.** Command help now sends unrecognized workflow names to topic lookup. The final pinned debug build at 04:02 UTC on 2026-12-27 resolved all 29 tested direct topics, including the original ten. A fresh reader verified six variants across the CLI and isolated stdio: missing reply, missing-receipt, reconnecting, salutation, paused and runvil-step. The intentional typo jobbs suggested jobs and supplied a help resource link. These are targeted checks of observed misses, not an estimate for arbitrary queries.
+
+**Cost.** Counts use o200k_base on rendered pages. The pre-migration debug build at 02:49 UTC and the final candidate used the installed built-in Packs with user and system Plugins excluded for topic measurements. The entry card plus index fell from 1,872 to 1,209 tokens and cli from 6,290 to 4,781. The full manual grew from 38,271 to 44,253 with the new operation references. Engine was 11,469. These totals exceed the historical soft budgets. Focused pages cost 291 for quickstart, 700 for inspect, 795 for jobs, 1,185 for mcp-server and 1,595 for replay. These are page costs, not per-reader totals. Reader tasks changed between rounds.

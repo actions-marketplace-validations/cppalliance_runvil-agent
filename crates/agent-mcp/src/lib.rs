@@ -14,6 +14,7 @@
 //!   strictly read-only over MCP.
 
 mod bridge;
+mod client;
 mod error;
 mod jobs;
 mod protocol;
@@ -23,6 +24,8 @@ mod tools;
 
 pub use crate::bridge::BridgeOptions;
 pub use crate::bridge::run_stdio_bridge;
+pub use crate::client::CallToolResult;
+pub use crate::client::call_daemon;
 pub use crate::error::McpError;
 pub use crate::server::ServeOptions;
 pub use crate::server::ServerHandle;

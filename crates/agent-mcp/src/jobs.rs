@@ -1,66 +1,73 @@
-//! Detached multi-hour job registry backing `runvil_run`, `runvil_replay`,
-//! `runvil_step`, `runvil_continue`, `runvil_inspect`, `runvil_cancel`, and
-//! MCP `tasks/*`.
+//! Detached jobs. Admission, retry binding, task reservations and eviction
+//! share one lock. A waiter holds its own job reference, never the index.
+
+mod result;
+mod tasks;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use agent_host::{
-    Diagnostic, ProgressSnapshot, RunCancel, RunOutcome, RunProgress, RunRequest, SharedRuntime,
-    execute_shared,
-};
-use serde_json::{Map, Value, json};
+use agent_host::{RunCancel, RunProgress, RunRequest, SharedRuntime, execute_shared};
+use futures_util::FutureExt as _;
+use serde_json::{Map, Value};
+use sha2::{Digest as _, Sha256};
+use time::OffsetDateTime;
 use tokio::sync::{Notify, Semaphore, mpsc};
+
+use self::result::JobResult;
 
 const MAX_RETAINED_COMPLETED: usize = 256;
 const COMPLETED_RETENTION: Duration = Duration::from_hours(24);
 const DEFAULT_WORKER_CONCURRENCY: usize = 16;
+const MAX_ACTIVE: usize = 64;
+// A task must still have a slot after it finishes, even if ordinary jobs
+// complete during its lifetime. Leave room for ordinary receipts too.
+const MAX_TASKS: usize = MAX_RETAINED_COMPLETED / 2;
 const PROGRESS_EMIT_MIN_GAP: Duration = Duration::from_secs(2);
 
-/// Progress notification pushed onto an active SSE response stream when the
-/// client supplied `_meta.progressToken`.
+/// Live progress for one request that supplied a progress token.
 #[derive(Debug, Clone)]
 pub(crate) struct ProgressFrame {
     pub(crate) progress: u64,
     pub(crate) message: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum JobState {
-    Running,
-    Completed,
-    Paused,
-    Failed,
-    Canceled,
+/// Fingerprints only. Construct after argument validation and before
+/// resolving a workspace, opening a file or attaching credentials.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Retry {
+    key: [u8; 32],
+    execution: [u8; 32],
 }
 
-impl JobState {
-    #[must_use]
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Running => "running",
-            Self::Completed => "completed",
-            Self::Paused => "paused",
-            Self::Failed => "failed",
-            Self::Canceled => "canceled",
-        }
-    }
-
-    #[must_use]
-    pub(crate) const fn mcp_task_status(self) -> &'static str {
-        match self {
-            Self::Running => "working",
-            Self::Completed | Self::Paused => "completed",
-            Self::Failed => "failed",
-            Self::Canceled => "cancelled",
-        }
-    }
-
-    #[must_use]
-    pub(crate) const fn is_terminal(self) -> bool {
-        !matches!(self, Self::Running)
+impl Retry {
+    pub(crate) fn new(name: &str, args: &Map<String, Value>) -> Option<Self> {
+        let key = args.get("retry_key")?.as_str()?;
+        let mut fields = args.clone();
+        fields.retain(|k, v| match k.as_str() {
+            "wait_seconds" | "retry_key" | "_meta" => false,
+            "offline" => v != false,
+            "roles" => !v.as_object().is_some_and(Map::is_empty),
+            "include_dirs" => !v.as_array().is_some_and(Vec::is_empty),
+            _ => true,
+        });
+        // Also canonicalize nested input objects when another dependency
+        // enables serde_json's preserve_order feature. Array order matters.
+        let mut execution = Value::Object(fields);
+        execution.sort_all_objects();
+        Some(Self {
+            key: Sha256::digest(key).into(),
+            execution: Sha256::new()
+                .chain_update(name)
+                .chain_update([0])
+                .chain_update(execution.to_string())
+                .finalize()
+                .into(),
+        })
     }
 }
 
@@ -70,122 +77,166 @@ pub(crate) struct JobSpec {
     pub(crate) no_journal_note: Option<String>,
 }
 
-struct JobRecord {
-    id: String,
-    label: String,
-    journal_path: Option<String>,
-    no_journal_note: Option<String>,
-    state: JobState,
-    started_at: Instant,
-    finished_at: Option<Instant>,
-    cancel: RunCancel,
-    progress: RunProgress,
-    done_notify: Arc<Notify>,
-    payload: Option<Value>,
-    is_error: bool,
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AdmissionError {
+    Conflict,
+    Capacity,
 }
 
-impl JobRecord {
-    fn journal_label(&self) -> Option<String> {
-        self.journal_path
-            .as_deref()
-            .map(|path| self.progress.redact_label(path))
+struct Job {
+    id: String,
+    started_at: Instant,
+    retry: Option<Retry>,
+    task: OnceLock<tasks::Lease>,
+    cancel: RunCancel,
+    done: Notify,
+    record: Mutex<JobRecord>,
+}
+
+struct JobRecord {
+    spec: JobSpec,
+    progress: RunProgress,
+    queued: bool,
+    cancel_requested_at: Option<OffsetDateTime>,
+    finished: Option<Finished>,
+}
+
+struct Finished {
+    at: Instant,
+    wall_time: OffsetDateTime,
+    result: JobResult,
+}
+
+impl Job {
+    fn record(&self) -> MutexGuard<'_, JobRecord> {
+        self.record.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn finish_progress(&mut self, telemetry: RunProgress) {
-        self.label = self.progress.redact_label(&self.label);
-        self.journal_path = self.journal_label();
-        self.progress = telemetry;
+    fn request_cancel(&self) {
+        let mut record = self.record();
+        if record.finished.is_none() && record.cancel_requested_at.is_none() {
+            record.cancel_requested_at = Some(OffsetDateTime::now_utc());
+            self.cancel.cancel();
+            record.progress.note("cancel requested");
+        }
     }
 
-    fn snapshot_json(&self) -> Value {
-        let elapsed_secs = self
-            .finished_at
-            .unwrap_or_else(Instant::now)
-            .saturating_duration_since(self.started_at)
-            .as_secs();
-        let snap: ProgressSnapshot = self.progress.snapshot();
-        let mut obj = Map::new();
-        obj.insert(String::from("job_id"), Value::String(self.id.clone()));
-        obj.insert(
-            String::from("status"),
-            Value::String(String::from(self.state.as_str())),
-        );
-        obj.insert(
-            String::from("prompt"),
-            Value::String(self.progress.redact_label(&self.label)),
-        );
-        obj.insert(String::from("elapsed_secs"), Value::from(elapsed_secs));
-        if let Some(jp) = self.journal_label() {
-            obj.insert(String::from("journal"), Value::String(jp));
+    async fn execute(
+        &self,
+        workers: &Semaphore,
+        request: RunRequest,
+        runtime: SharedRuntime,
+        progress: RunProgress,
+    ) -> JobResult {
+        let permit = tokio::select! {
+            biased;
+            () = self.cancel.canceled() => return JobResult::queued_cancel(),
+            permit = workers.acquire() => permit,
+        };
+        let Ok(_permit) = permit else {
+            return JobResult::internal();
+        };
+        if self.cancel.is_canceled() {
+            return JobResult::queued_cancel();
         }
-        obj.insert(
-            String::from("progress"),
-            serde_json::to_value(&snap).unwrap_or(Value::Null),
-        );
-        if let Some(ref note) = self.no_journal_note {
-            obj.insert(String::from("note"), Value::String(note.clone()));
+        self.record().queued = false;
+        let output = request.output.clone();
+        match execute_shared(
+            request,
+            &runtime,
+            self.cancel.clone(),
+            Some(progress.clone()),
+        )
+        .await
+        {
+            Ok(outcome) => JobResult::success(outcome, &progress, output.as_deref()),
+            Err(failure) => JobResult::failure(&failure, self.cancel.is_canceled()),
         }
-        if let Some(ref payload) = self.payload {
-            if let Some(map) = payload.as_object() {
-                for (k, v) in map {
-                    obj.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+}
+
+#[derive(Default)]
+struct Index {
+    jobs: BTreeMap<String, Arc<Job>>,
+    retries: BTreeMap<[u8; 32], String>,
+    tasks: BTreeMap<String, String>,
+    completed: VecDeque<(Instant, String)>,
+}
+
+impl Index {
+    fn recover(&self, retry: &Retry) -> Result<Option<String>, AdmissionError> {
+        let Some(id) = self.retries.get(&retry.key) else {
+            return Ok(None);
+        };
+        if self.jobs[id].retry.as_ref() != Some(retry) {
+            return Err(AdmissionError::Conflict);
+        }
+        Ok(Some(id.clone()))
+    }
+
+    fn active_count(&self) -> usize {
+        self.jobs.len() - self.completed.len()
+    }
+
+    fn insert(&mut self, spec: JobSpec, retry: Option<Retry>, progress: RunProgress) -> Arc<Job> {
+        let job = Arc::new(Job {
+            id: format!("job-{:032x}", rand::random::<u128>()),
+            started_at: Instant::now(),
+            retry,
+            task: OnceLock::new(),
+            cancel: RunCancel::new(),
+            done: Notify::new(),
+            record: Mutex::new(JobRecord {
+                spec,
+                progress,
+                queued: true,
+                cancel_requested_at: None,
+                finished: None,
+            }),
+        });
+        if let Some(retry) = &job.retry {
+            self.retries.insert(retry.key, job.id.clone());
+        }
+        self.jobs.insert(job.id.clone(), Arc::clone(&job));
+        job
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some((expires, _)) = self.completed.front() {
+            let oldest = if now >= *expires {
+                0
+            } else if self.completed.len() > MAX_RETAINED_COMPLETED {
+                // At most MAX_TASKS entries can be reserved, so there is
+                // always an ordinary job to evict when over capacity.
+                let Some(pos) = self
+                    .completed
+                    .iter()
+                    .position(|(_, id)| self.jobs[id].task.get().is_none())
+                else {
+                    break;
+                };
+                pos
+            } else {
+                break;
+            };
+            if let Some((_, id)) = self.completed.remove(oldest)
+                && let Some(job) = self.jobs.remove(&id)
+            {
+                if let Some(retry) = &job.retry {
+                    self.retries.remove(&retry.key);
                 }
-            } else {
-                obj.insert(String::from("result"), payload.clone());
+                if let Some(task) = job.task.get() {
+                    self.tasks.remove(&task.id);
+                }
             }
-        } else if self.state == JobState::Running {
-            obj.insert(
-                String::from("next_step"),
-                Value::String(format!(
-                    "Job is still running in the background. Poll with `runvil_inspect` (job_id=\"{}\", wait_seconds=25) or stop it with `runvil_cancel` (job_id=\"{}\").",
-                    self.id, self.id
-                )),
-            );
         }
-        Value::Object(obj)
-    }
-
-    fn summary_row(&self) -> Value {
-        let elapsed_secs = self
-            .finished_at
-            .unwrap_or_else(Instant::now)
-            .saturating_duration_since(self.started_at)
-            .as_secs();
-        let snap = self.progress.snapshot();
-        json!({
-            "job_id": self.id,
-            "status": self.state.as_str(),
-            "prompt": self.progress.redact_label(&self.label),
-            "elapsed_secs": elapsed_secs,
-            "current_section": snap.current_section,
-            "rounds": snap.rounds,
-            "tool_calls": snap.tool_calls,
-            "journal": self.journal_label(),
-        })
-    }
-
-    fn mcp_task_json(&self) -> Value {
-        let snap = self.progress.snapshot();
-        json!({
-            "taskId": self.id,
-            "status": self.state.mcp_task_status(),
-            "statusMessage": if snap.last_message.is_empty() {
-                String::from(self.state.as_str())
-            } else {
-                snap.last_message
-            },
-            "pollInterval": 5000,
-        })
     }
 }
 
 /// Process-wide detached job manager owned by the MCP daemon.
 pub(crate) struct JobRegistry {
-    next_seq: AtomicU64,
-    jobs: Mutex<BTreeMap<String, Arc<Mutex<JobRecord>>>>,
-    completed_order: Mutex<VecDeque<String>>,
-    workers: Arc<Semaphore>,
+    index: Mutex<Index>,
+    workers: Semaphore,
 }
 
 impl std::fmt::Debug for JobRegistry {
@@ -200,114 +251,91 @@ impl std::fmt::Debug for JobRegistry {
 impl JobRegistry {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            next_seq: AtomicU64::new(1),
-            jobs: Mutex::new(BTreeMap::new()),
-            completed_order: Mutex::new(VecDeque::new()),
-            workers: Arc::new(Semaphore::new(DEFAULT_WORKER_CONCURRENCY)),
+            index: Mutex::new(Index::default()),
+            workers: Semaphore::new(DEFAULT_WORKER_CONCURRENCY),
         })
     }
 
+    // Lock order is index, then job. Reads clone the job reference before
+    // formatting a result or waiting. Nothing holds either lock across await.
+    fn index(&self) -> MutexGuard<'_, Index> {
+        let mut index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
+        index.prune(Instant::now());
+        index
+    }
+
     pub(crate) fn active_count(&self) -> u64 {
-        let map = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-        map.values()
-            .filter(|rec| {
-                !rec.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .state
-                    .is_terminal()
-            })
-            .count() as u64
+        self.index().active_count() as u64
     }
 
     pub(crate) fn completed_count(&self) -> u64 {
-        let map = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-        map.values()
-            .filter(|rec| {
-                rec.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .state
-                    .is_terminal()
-            })
-            .count() as u64
+        self.index().completed.len() as u64
     }
 
-    /// Starts a detached prompt execution task inside `runvil serve` and
-    /// returns its durable `job_id`.
+    /// Check a submission before resolving any external resources. A hit
+    /// remains usable after the original workspace is closed.
+    pub(crate) fn recover(&self, retry: &Retry) -> Result<Option<String>, AdmissionError> {
+        self.index().recover(retry)
+    }
+
+    /// Lookup only. A miss after eviction or restart is inconclusive.
+    pub(crate) fn lookup_key(&self, key: &str) -> Option<String> {
+        let digest: [u8; 32] = Sha256::digest(key).into();
+        self.index().retries.get(&digest).cloned()
+    }
+
+    /// Only the winner of admission starts a worker, even if two callers
+    /// both missed the preflight lookup.
     pub(crate) fn spawn_run(
         self: &Arc<Self>,
         request: RunRequest,
         runtime: SharedRuntime,
         spec: JobSpec,
-    ) -> String {
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let nonce: u32 = rand::random();
-        let job_id = format!("job-{seq}-{nonce:08x}");
-
-        let cancel = RunCancel::new();
+        retry: Option<Retry>,
+    ) -> Result<String, AdmissionError> {
         let telemetry = RunProgress::new();
         let progress = telemetry.for_request(&request);
-        let done_notify = Arc::new(Notify::new());
-        let entry = Arc::new(Mutex::new(JobRecord {
-            id: job_id.clone(),
-            label: spec.label,
-            journal_path: spec.journal_path,
-            no_journal_note: spec.no_journal_note,
-            state: JobState::Running,
-            started_at: Instant::now(),
-            finished_at: None,
-            cancel: cancel.clone(),
-            progress: progress.clone(),
-            done_notify: Arc::clone(&done_notify),
-            payload: None,
-            is_error: false,
-        }));
-
+        let mut index = self.index();
+        if let Some(key) = &retry
+            && let Some(id) = index.recover(key)?
         {
-            let mut map = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-            map.insert(job_id.clone(), Arc::clone(&entry));
+            return Ok(id);
         }
-
+        if index.active_count() >= MAX_ACTIVE {
+            return Err(AdmissionError::Capacity);
+        }
+        let job = index.insert(spec, retry, progress.clone());
+        drop(index);
+        let id = job.id.clone();
         let registry = Arc::clone(self);
-        let id_for_task = job_id.clone();
-        let workers = Arc::clone(&self.workers);
         tokio::spawn(async move {
-            let permit = workers.acquire_owned().await.ok();
-            let result = execute_shared(request, &runtime, cancel, Some(progress)).await;
-            drop(permit);
-
-            let (final_state, payload, is_error) = match result {
-                Ok(outcome) => outcome_to_job_payload(outcome),
-                Err(failure) => {
-                    let diag = Diagnostic::from_host_failure(&failure);
-                    let state = if diag.exit_kind() == agent_host::ExitKind::Canceled {
-                        JobState::Canceled
-                    } else {
-                        JobState::Failed
-                    };
-                    let mut body = json!({
-                        "diagnostic": diag.to_json_value(failure.redactor()),
-                        "error_text": diag.render_text(failure.redactor()),
-                    });
-                    if let Some((id, _)) = failure.recording() {
-                        body["run_id"] = Value::from(id.get());
-                    }
-                    (state, body, true)
-                }
-            };
-
-            {
-                let mut rec = entry.lock().unwrap_or_else(PoisonError::into_inner);
-                rec.finish_progress(telemetry);
-                rec.state = final_state;
-                rec.finished_at = Some(Instant::now());
-                rec.payload = Some(payload);
-                rec.is_error = is_error;
-            }
-            done_notify.notify_waiters();
-            registry.record_completed(&id_for_task);
+            let work = job.execute(&registry.workers, request, runtime, progress);
+            let result = AssertUnwindSafe(work)
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| JobResult::internal());
+            registry.finish(&job, telemetry, result);
         });
+        Ok(id)
+    }
 
-        job_id
+    fn finish(&self, job: &Job, telemetry: RunProgress, result: JobResult) {
+        let mut index = self.index();
+        let mut record = job.record();
+        record.finish_progress(telemetry);
+        let now = Instant::now();
+        record.finished = Some(Finished {
+            at: now,
+            wall_time: OffsetDateTime::now_utc(),
+            result,
+        });
+        index
+            .completed
+            .push_back((now + COMPLETED_RETENTION, job.id.clone()));
+        index.prune(now);
+        drop(record);
+        drop(index);
+        job.done.notify_waiters();
     }
 
     /// Waits up to `wait` for `job_id` to reach a terminal state while
@@ -319,231 +347,48 @@ impl JobRegistry {
         wait: Duration,
         progress_tx: Option<&mpsc::Sender<ProgressFrame>>,
     ) -> Option<(Value, bool)> {
-        let entry = {
-            let map = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-            map.get(job_id).cloned()?
+        let job = self.index().jobs.get(job_id).cloned()?;
+        // Register before checking completion. notify_waiters wakes every
+        // existing Notified, even one that hasn't yet been polled.
+        let done = job.done.notified();
+        let progress = {
+            let record = job.record();
+            if record.finished.is_some() || wait.is_zero() {
+                return Some(record.snapshot(&job));
+            }
+            record.progress.clone()
         };
-
-        let (progress, done_notify) = {
-            let rec = entry.lock().unwrap_or_else(PoisonError::into_inner);
-            if rec.state.is_terminal() || wait.is_zero() {
-                return Some((rec.snapshot_json(), rec.is_error));
+        let updates = async {
+            let Some(tx) = progress_tx else {
+                return std::future::pending::<()>().await;
+            };
+            let mut sequence = 0;
+            loop {
+                let snap = progress.wait_after(sequence).await;
+                if job.record().finished.is_some() {
+                    return;
+                }
+                sequence = snap.sequence;
+                let _ = tx.try_send(ProgressFrame {
+                    progress: sequence,
+                    message: progress.redact_label(&snap.last_message),
+                });
+                tokio::time::sleep(PROGRESS_EMIT_MIN_GAP).await;
             }
-            (rec.progress.clone(), Arc::clone(&rec.done_notify))
         };
-
-        let deadline = tokio::time::Instant::now() + wait;
-        let mut last_seq = progress.snapshot().sequence;
-        let mut last_emit = Instant::now()
-            .checked_sub(PROGRESS_EMIT_MIN_GAP)
-            .unwrap_or_else(Instant::now);
-
-        loop {
-            let done_fut = done_notify.notified();
-            tokio::pin!(done_fut);
-            done_fut.as_mut().enable();
-
-            {
-                let rec = entry.lock().unwrap_or_else(PoisonError::into_inner);
-                if rec.state.is_terminal() {
-                    return Some((rec.snapshot_json(), rec.is_error));
-                }
-            }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-
-            let prog_fut = progress.wait_after(last_seq);
-            tokio::select! {
-                biased;
-                () = done_fut => {
-                    let rec = entry.lock().unwrap_or_else(PoisonError::into_inner);
-                    return Some((rec.snapshot_json(), rec.is_error));
-                }
-                snap = prog_fut => {
-                    last_seq = snap.sequence;
-                    if let Some(tx) = progress_tx
-                        && last_emit.elapsed() >= PROGRESS_EMIT_MIN_GAP
-                    {
-                        last_emit = Instant::now();
-                        let _ = tx.try_send(ProgressFrame {
-                            progress: snap.sequence,
-                            message: snap.last_message,
-                        });
-                    }
-                }
-                () = tokio::time::sleep(remaining) => {
-                    break;
-                }
-            }
+        tokio::select! {
+            biased;
+            () = done => {},
+            () = tokio::time::sleep(wait) => {},
+            () = updates => {},
         }
-
-        let rec = entry.lock().unwrap_or_else(PoisonError::into_inner);
-        Some((rec.snapshot_json(), rec.is_error))
+        Some(job.record().snapshot(&job))
     }
 
-    /// Explicitly cancels a running job via its [`RunCancel`] token.
+    /// Request cancellation. The worker alone confirms how the job ended.
     pub(crate) fn cancel_job(&self, job_id: &str) -> Option<Value> {
-        let entry = {
-            let map = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-            map.get(job_id).cloned()?
-        };
-        let rec = entry.lock().unwrap_or_else(PoisonError::into_inner);
-        if !rec.state.is_terminal() {
-            rec.cancel.cancel();
-            rec.progress.note("cancel requested");
-        }
-        let mut snap = rec.snapshot_json();
-        if let Some(obj) = snap.as_object_mut() {
-            obj.insert(String::from("cancel_requested"), Value::Bool(true));
-        }
-        Some(snap)
-    }
-
-    /// Lists all active and recently retained jobs.
-    pub(crate) fn list_jobs(&self) -> Vec<Value> {
-        let map = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-        map.values()
-            .map(|entry| {
-                entry
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .summary_row()
-            })
-            .collect()
-    }
-
-    /// Returns MCP `tasks/get` view for `task_id`.
-    pub(crate) fn mcp_task_get(&self, task_id: &str) -> Option<Value> {
-        let map = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-        let entry = map.get(task_id)?;
-        Some(
-            entry
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .mcp_task_json(),
-        )
-    }
-
-    /// Returns MCP `tasks/list` payload.
-    pub(crate) fn mcp_task_list(&self) -> Value {
-        let map = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-        let tasks: Vec<Value> = map
-            .values()
-            .map(|entry| {
-                entry
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .mcp_task_json()
-            })
-            .collect();
-        json!({ "tasks": tasks })
-    }
-
-    fn record_completed(&self, job_id: &str) {
-        let mut order = self
-            .completed_order
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        order.push_back(job_id.to_owned());
-
-        let now = Instant::now();
-        let mut to_evict = Vec::new();
-        while order.len() > MAX_RETAINED_COMPLETED {
-            if let Some(old) = order.pop_front() {
-                to_evict.push(old);
-            }
-        }
-        let mut map = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-        for old in to_evict {
-            map.remove(&old);
-        }
-        while let Some(front) = order.front() {
-            let expired = map.get(front).is_some_and(|rec| {
-                rec.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .finished_at
-                    .is_some_and(|done| now.saturating_duration_since(done) >= COMPLETED_RETENTION)
-            });
-            if expired {
-                if let Some(id) = order.pop_front() {
-                    map.remove(&id);
-                }
-            } else {
-                break;
-            }
-        }
-    }
-}
-
-fn outcome_to_job_payload(outcome: RunOutcome) -> (JobState, Value, bool) {
-    match outcome {
-        RunOutcome::Completed {
-            output,
-            run_id,
-            usage,
-            dumped_dir,
-            dumped_files,
-            warnings,
-        } => {
-            let usage_val = usage.map(|u| {
-                json!({
-                    "calls": u.calls,
-                    "prompt_tokens": u.prompt_tokens,
-                    "completion_tokens": u.completion_tokens,
-                    "total_tokens": u.total_tokens,
-                    "cached_tokens": u.cached_tokens,
-                    "model_ms": u.model_ms,
-                })
-            });
-            let body = json!({
-                "output": output,
-                "run_id": run_id.map(runvil::harness::RunId::get),
-                "usage": usage_val,
-                "dumped_dir": dumped_dir.map(|p| p.to_string_lossy().into_owned()),
-                "dumped_files": dumped_files,
-                "warnings": warnings,
-            });
-            (JobState::Completed, body, false)
-        }
-        RunOutcome::Paused {
-            run_id,
-            parent_run_id,
-            replayed_records,
-            hit,
-            dumped_dir,
-            dumped_files,
-            warnings,
-        } => {
-            let body = json!({
-                "run_id": run_id.get(),
-                "parent_run_id": parent_run_id.map(runvil::harness::RunId::get),
-                "replayed_records": replayed_records,
-                "pause_seq": hit.pause_seq,
-                "task_id": hit.task_id,
-                "section": hit.section,
-                "reason": hit.reason,
-                "dumped_dir": dumped_dir.map(|p| p.to_string_lossy().into_owned()),
-                "dumped_files": dumped_files,
-                "warnings": warnings,
-            });
-            (JobState::Paused, body, false)
-        }
-        RunOutcome::CheckPassed {
-            prompt_name,
-            included_prompts,
-            plugins_loaded,
-            warnings,
-        } => {
-            let body = json!({
-                "ok": true,
-                "prompt": prompt_name,
-                "included_prompts": included_prompts,
-                "plugins_loaded": plugins_loaded,
-                "warnings": warnings,
-            });
-            (JobState::Completed, body, false)
-        }
+        let job = self.index().jobs.get(job_id).cloned()?;
+        job.request_cancel();
+        Some(job.record().snapshot(&job).0)
     }
 }

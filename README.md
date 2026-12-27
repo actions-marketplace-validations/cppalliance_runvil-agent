@@ -45,7 +45,7 @@ Now just open a chat and say:
 
 > *"Help me write a Runvil prompt that researches a topic, deduplicates sources, and writes a brief."*
 
-Because your harness sees the Runvil MCP tools (`runvil_doc`, `runvil_check`, `runvil_run`, `runvil_inspect`, `runvil_replay`, `runvil_step`, `runvil_models`), it can explore the live documentation on its own, draft the prompt, check syntax, run it against real models, inspect intermediate state and token spend, and iterate in a loop until your prompt is fast, reliable, and tuned for quality.
+The editor can call `runvil_doc({"topics":["quickstart"]})` for a complete prompt, `runvil_check` to validate it and `runvil_run` to execute it. For on-demand stdio setup see [Connect an editor to Runvil](docs/mcp-server.md). To call other MCP servers **from Lua**, see [outbound MCP settings](docs/mcp-client.md).
 
 ## Configure Keys and Local Models Once
 
@@ -59,25 +59,27 @@ Run `runvil login` to open the local credentials console in your browser. Paste 
 - **Local models and Unsloth:** First-class support for **Unsloth Studio** (`unsloth/<model>`), RunPod, and any custom OpenAI-, Anthropic-, or Gemini-compatible local endpoint.
 - **Mix models by role:** Bind `default`, `strong`, `fast`, `small`, and `creative` roles once (for example, Claude Opus for `strong`, Gemini Flash for `fast`, and a local Unsloth model for `small`) and switch providers without touching prompt code.
 
-## Self-Hosted Documentation Built Right In
+## Find help by task
 
-No hunting through stale wikis or stuffing megabytes of docs into context. Every `runvil` binary ships a compact, scoped help system that both you and your AI harness can query by exact topic (`runvil doc` on the CLI, or `runvil_doc` over MCP):
+Use a task, command, tool name or option. `runvil doc step`, `runvil_doc({"topics":["runvil_replay"]})` and `runvil://docs/replay` lead to the same worked example on matching builds.
 
 <div align="center">
 <img src="images/docs-preview.png" alt="Terminal preview of runvil doc showing built-in scopes and installed packs" width="88%">
 </div>
 
 ```sh
-runvil --help-model                    # Compact entry card + live scope index
-runvil doc engine/language engine/tasks # Pull only the exact topics you need
-runvil doc engine/models               # Model options in this binary
+runvil --help-model                     # First prompt and topic index
+runvil doc engine/language engine/tasks # Syntax and parallel work
+runvil doc models engine/models         # Available IDs vs Lua model controls
+runvil doc workspaces                   # Run a directory of prompts
+runvil daemon doc jobs                  # Recovery on the connected daemon
 ```
 
-Over MCP, call `runvil_doc` with `{"topics":["engine/models"]}` or read `runvil://docs/engine/models`. The daemon serves its own embedded help, so check its version if it differs from your CLI.
+The daemon serves its own embedded help. Compare `serverInfo.version` with `runvil --version` if the CLI differs. Exact Pack and tool names keep their meanings. Use `agent/replay` to select the command when a Pack owns its name.
 
 ## Hello World
 
-Save as `hello.md`:
+Save as `hello.md`. This first example works offline:
 
 ````markdown
 ---
@@ -86,24 +88,50 @@ description: Greet a caller using Markdown prose and Lua
 runvil: 0
 ---
 
-## Greet
-
-Reply with a sharp one-line welcome.
+## Prepare
 
 ```lua
-return models.infer(prose .. "\n\nCaller: " .. (args.text or "world"))
+var.name = args.text or "world"
+```
+
+## Greet
+
+Hello, {{ var.name }}!
+
+```lua
+return prose
 ```
 ````
 
-```sh
-runvil hello.md --model anthropic/claude-sonnet-4-6 --input "Ada"
-```
+Expect **Hello, Ada!** Choose one:
+
+- Local: `runvil hello.md --input Ada --offline`
+- Daemon: `runvil daemon run hello.md --input Ada --offline`
+- MCP: `runvil_run({"prompt":"hello.md","input":"Ada","offline":true})` with a path the daemon can read.
+
+To validate without running, use `runvil hello.md --check` or `runvil_check({"prompt":"hello.md"})`. Offline execution blocks live inference, Brave search and outbound MCP calls. Lua and file writes still run.
+
+## Follow a job or debug a recording
+
+`runvil daemon run hello.md --offline --wait-seconds 0` submits background work. Use `runvil daemon get-job JOB_ID --wait-seconds 25` to follow the returned handle. The wait limits how long this call blocks. `--timeout-seconds` limits execution.
+
+Before submitting work you need to recover, generate and save a private random UUID as `retry_key`. If the first reply is lost, call `runvil_get_job({"retry_key":"KEY"})` with the same key. A match confirms admission. A miss after eviction or restart is inconclusive. Check [job recovery](docs/jobs.md) before repeating work.
+
+For a recording use `runvil hello.md --input Ada --offline --journal runs.db --stop-after Prepare`. Edit Greet and run `runvil replay 1 --journal runs.db --prompt hello.md --until-after Prepare --offline`, substituting the actual ID. Omitting the prompt reuses the archive. Follow each child ID. See [replay and stepping](docs/replay.md).
+
+### Updating an MCP client
+
+Refresh `tools/list` and cached schemas after upgrading. Older names still resolve as help topics. For calls:
+
+- Replace `runvil_step` with `runvil_replay` plus `"step":"section"` or `"step":"effect"`. Replace `runvil_continue` with `runvil_replay` without a stop. Use `until_record` for record cutoffs. Local `runvil step` and `runvil continue` still work.
+- Use `runvil_get_job` for job status, `runvil_runs` for journal listings and `runvil_inspect` with a `run_id` and composable selectors such as `"manifest":true,"rounds":true`. Give `journal` explicitly for daemon runs listings, inspect, replay and export.
+- Pass the handle from `runvil_open` as `workspace_id`. `workspace` now names a directory for one call. See [workspaces](docs/workspaces.md).
 
 ## Choose a model and reasoning level
 
 `runvil models --provider anthropic` queries live model IDs. For a live run, select `--model endpoint/model`, set `RUNVIL_MODEL`, or bind a role such as `--role strong=anthropic/claude-opus-4-6`. For an OpenAI-compatible server, register its API root with `runvil auth add-endpoint` and use its ID as the endpoint. The Web Plugin uses a separate Brave key for `web/search`. Use `--offline` for model-free runs.
 
-Use `models.use("strong", {max_tokens = 8192})` to switch models and cap generation. For deployments that support reasoning levels, try this replacement for the Lua block above:
+Use `models.use("strong", {max_tokens = 8192})` to switch models and cap generation. For deployments that support reasoning levels, try this replacement for the Greet Lua block with a live role binding instead of `--offline`:
 
 ```lua
 local review = models.get("strong", { effort = "highest", max_tokens = 8192 })

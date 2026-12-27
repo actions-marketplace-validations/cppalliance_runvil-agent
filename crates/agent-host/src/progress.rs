@@ -204,41 +204,31 @@ impl RunProgress {
         self.inner.notify.notify_waiters();
     }
 
-    pub(crate) fn observe_record(
-        &self,
-        record: &Record,
-        event: Option<&Event>,
-        redactor: &Redactor,
-    ) {
+    fn observe_record(&self, record: &Record, redactor: &Redactor) {
         let mut guard = self
             .inner
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut changed = false;
 
-        match record.kind {
-            RecordKind::Event => {
-                if let Some(ev) = event {
-                    changed |= apply_typed_event(&mut guard, ev, redactor);
-                } else {
-                    changed |= apply_payload_event(&mut guard, &record.payload, redactor);
-                }
-            }
+        let changed = match record.kind {
+            // The Harness already serialized the event into this record.
+            RecordKind::Event => apply_payload_event(&mut guard, &record.payload, redactor),
             RecordKind::Effect => {
-                if record.payload.get("ToolCall").is_some() {
-                    guard.tool_calls = guard.tool_calls.saturating_add(1);
-                    changed = true;
+                if record.payload.get("ToolCall").is_none() {
+                    return;
                 }
+                guard.tool_calls = guard.tool_calls.saturating_add(1);
+                true
             }
             RecordKind::Answer => {
-                if let Some(chat) = record.payload.get("Chat") {
-                    guard.rounds = guard.rounds.saturating_add(1);
-                    accumulate_chat_tokens(&mut guard, chat);
-                    changed = true;
+                if record.payload.pointer("/Chat/Ok").is_none() {
+                    return;
                 }
+                guard.rounds = guard.rounds.saturating_add(1);
+                true
             }
-        }
+        };
 
         if changed {
             guard.sequence = guard.sequence.saturating_add(1);
@@ -247,11 +237,6 @@ impl RunProgress {
             self.inner.notify.notify_waiters();
         }
     }
-}
-
-fn apply_typed_event(snap: &mut ProgressSnapshot, event: &Event, redactor: &Redactor) -> bool {
-    let serialized = serde_json::to_value(event).unwrap_or(Value::Null);
-    apply_payload_event(snap, &serialized, redactor)
 }
 
 fn apply_payload_event(snap: &mut ProgressSnapshot, payload: &Value, redactor: &Redactor) -> bool {
@@ -267,8 +252,17 @@ fn apply_payload_event(snap: &mut ProgressSnapshot, payload: &Value, redactor: &
             }
             false
         }
-        "section_succeeded" | "section_ended" => {
+        "section_finished" => {
             snap.completed_sections = snap.completed_sections.saturating_add(1);
+            true
+        }
+        // The compact Chat answer identifies the completed round. The
+        // assistant reply event contains its provider's measurements.
+        "assistant_reply" => {
+            let Some(usage) = payload.pointer("/metrics/usage") else {
+                return false;
+            };
+            accumulate_chat_tokens(snap, usage);
             true
         }
         "lua" | "log" => {
@@ -295,15 +289,7 @@ fn apply_payload_event(snap: &mut ProgressSnapshot, payload: &Value, redactor: &
     }
 }
 
-fn accumulate_chat_tokens(snap: &mut ProgressSnapshot, chat: &Value) {
-    let usage = chat
-        .get("Ok")
-        .and_then(|ok| ok.get("metrics"))
-        .and_then(|m| m.get("usage"))
-        .or_else(|| chat.get("usage"));
-    let Some(usage) = usage else {
-        return;
-    };
+fn accumulate_chat_tokens(snap: &mut ProgressSnapshot, usage: &Value) {
     if let Some(pt) = usage.get("prompt_tokens").and_then(Value::as_u64) {
         snap.prompt_tokens = snap.prompt_tokens.saturating_add(pt);
     }
@@ -371,7 +357,7 @@ impl RunRecorder for ProgressRecorder {
     }
 
     fn append(&self, run: RunId, record: Record) -> BoxFuture<'_, Result<(), Error>> {
-        self.progress.observe_record(&record, None, &self.redactor);
+        self.progress.observe_record(&record, &self.redactor);
         self.inner.append(run, record)
     }
 
@@ -381,8 +367,7 @@ impl RunRecorder for ProgressRecorder {
         record: Record,
         event: &'a Event,
     ) -> BoxFuture<'a, Result<(), Error>> {
-        self.progress
-            .observe_record(&record, Some(event), &self.redactor);
+        self.progress.observe_record(&record, &self.redactor);
         self.inner.append_event(run, record, event)
     }
 
@@ -438,7 +423,7 @@ impl RecordObserver for ProgressObserver {
         replayed: bool,
     ) {
         if !replayed {
-            self.progress.observe_record(record, event, &self.redactor);
+            self.progress.observe_record(record, &self.redactor);
         }
         if let Some(ref obs) = self.secondary {
             obs.on_record(run, seq, record, event, replayed);
@@ -449,5 +434,66 @@ impl RecordObserver for ProgressObserver {
         if let Some(ref obs) = self.secondary {
             obs.on_run_end(run, result);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn counts_live_core_records_once_and_excludes_failed_rounds() {
+        let progress = RunProgress::new();
+        let observer = ProgressObserver::new(None, progress.clone(), Redactor::default());
+        let mut record = Record {
+            task_id: "0".into(),
+            task_seq: 1,
+            kind: RecordKind::Event,
+            effect_id: None,
+            payload: Value::Null,
+        };
+        for kind in ["section_started", "section_finished"] {
+            let event: Event = serde_json::from_value(json!({
+                "kind": kind, "section": "Solve", "provenance": {"task": "0", "seq": 1}
+            }))
+            .unwrap();
+            record.payload = serde_json::to_value(&event).unwrap();
+            for replayed in [true, false] {
+                observer.on_record(RunId::from_raw(1), 1, &record, Some(&event), replayed);
+            }
+        }
+        let reply: Event = serde_json::from_value(json!({
+            "kind":"assistant_reply", "section":"Solve", "provenance":{"task":"0","seq":2},
+            "round":1, "turn":1, "text":"answer", "model":"example", "origin":"infer",
+            "finish_reason":"stop", "metrics":{"usage":{
+                "prompt_tokens":12, "completion_tokens":4, "total_tokens":16, "cached_tokens":8
+            }}
+        }))
+        .unwrap();
+        for (kind, payload) in [
+            (RecordKind::Effect, json!({"ToolCall": {}})),
+            (RecordKind::Answer, json!({"ToolCall": {"Ok": {}}})),
+            (RecordKind::Answer, json!({"Chat": {"Err": {}}})),
+            (
+                RecordKind::Answer,
+                json!({"Chat":{"Ok":{"reply":"answer"}}}),
+            ),
+            (RecordKind::Event, serde_json::to_value(reply).unwrap()),
+        ] {
+            record.kind = kind;
+            record.payload = payload;
+            observer.on_record(RunId::from_raw(1), 2, &record, None, false);
+        }
+        let snap = progress.snapshot();
+        assert_eq!(snap.current_section.as_deref(), Some("Solve"));
+        assert_eq!(snap.completed_sections, 1);
+        assert_eq!(snap.rounds, 1);
+        assert_eq!(snap.tool_calls, 1);
+        assert_eq!(snap.prompt_tokens, 12);
+        assert_eq!(snap.completion_tokens, 4);
+        assert_eq!(snap.cached_tokens, 8);
+        assert_eq!(snap.sequence, 5);
     }
 }

@@ -5,7 +5,7 @@
 use std::fs;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{ChildStdin, ChildStdout, Stdio};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -27,7 +27,7 @@ fn version_flags_report_the_agent_build() {
     }
 }
 
-fn read_json_line(reader: &mut BufReader<std::process::ChildStdout>) -> Value {
+fn read_json_line(reader: &mut BufReader<ChildStdout>) -> Value {
     let mut line = String::new();
     let n = reader.read_line(&mut line).expect("read stdout line");
     assert!(n > 0, "unexpected EOF from `runvil mcp` stdout");
@@ -36,6 +36,31 @@ fn read_json_line(reader: &mut BufReader<std::process::ChildStdout>) -> Value {
         "expected strict LF-only JSON framing, got {line:?}"
     );
     serde_json::from_str(line.trim_end_matches('\n')).expect("valid JSON-RPC frame")
+}
+
+fn exchange(stdin: &mut ChildStdin, stdout: &mut BufReader<ChildStdout>, frame: &Value) -> Value {
+    writeln!(stdin, "{frame}").unwrap();
+    stdin.flush().unwrap();
+    let response = read_json_line(stdout);
+    assert_eq!(response["id"], frame["id"], "{response}");
+    assert!(response.get("error").is_none(), "{response}");
+    response
+}
+
+fn initialize(stdin: &mut ChildStdin, stdout: &mut BufReader<ChildStdout>) -> Value {
+    let request = json!({
+        "jsonrpc":"2.0", "id":1, "method":"initialize", "params":{
+            "protocolVersion":"2025-11-25", "capabilities":{},
+            "clientInfo":{"name":"stdio-tests","version":"1.0"}
+        }
+    });
+    let response = exchange(stdin, stdout, &request);
+    assert_eq!(response["result"]["protocolVersion"], "2025-11-25");
+    assert!(response["result"]["capabilities"].get("tasks").is_none());
+    let initialized = json!({"jsonrpc":"2.0", "method":"notifications/initialized"});
+    writeln!(stdin, "{initialized}").unwrap();
+    stdin.flush().unwrap();
+    response
 }
 
 #[test]
@@ -52,25 +77,28 @@ fn model_help_matches_cli_mcp_tool_and_resources() {
         .unwrap();
     let mut stdin = bridge.stdin.take().unwrap();
     let mut stdout = BufReader::new(bridge.stdout.take().unwrap());
-    let initialize = json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"protocolVersion":"2025-11-25"}});
-    writeln!(stdin, "{initialize}").unwrap();
-    let initialized = json!({"jsonrpc":"2.0", "method":"notifications/initialized"});
-    writeln!(stdin, "{initialized}").unwrap();
-    stdin.flush().unwrap();
-    assert_eq!(read_json_line(&mut stdout)["id"], 1);
+    initialize(&mut stdin, &mut stdout);
     let mut id = 1;
     let mut request = |method: &str, params: Value| {
         id += 1;
         let frame = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
-        writeln!(stdin, "{frame}").unwrap();
-        stdin.flush().unwrap();
-        let response = read_json_line(&mut stdout);
-        assert_eq!(response["id"], id);
-        assert!(response.get("error").is_none(), "{response}");
-        response
+        exchange(&mut stdin, &mut stdout, &frame)
     };
     // Compare the linked Engine's rendered topic, not a copy of sibling Markdown.
-    for topic in ["index", "engine/models", "cli", "std/read", "all"] {
+    for topic in [
+        "index",
+        "engine/models",
+        "models",
+        "cli",
+        "runvil/cli",
+        "std/read",
+        "model-card",
+        "mcp",
+        "mcp-server",
+        "replay",
+        "jobs",
+        "all",
+    ] {
         let topics = if topic == "index" {
             vec![]
         } else {
@@ -80,9 +108,26 @@ fn model_help_matches_cli_mcp_tool_and_resources() {
         assert!(cli.status.success(), "{cli:?}");
         let markdown = String::from_utf8(cli.stdout).unwrap();
         match topic {
-            "index" => assert!(markdown.contains("`engine/models`")),
+            "index" => {
+                for key in ["engine/models", "mcp-server", "mcp-client"] {
+                    assert!(markdown.contains(key), "missing {key} in the index");
+                }
+            }
             "cli" => assert!(markdown.contains("`runvil doc engine/models`")),
             "engine/models" => assert!(markdown.starts_with("# `engine/models`")),
+            "models" => {
+                assert!(markdown.contains("runvil_models") && markdown.contains("engine/models"));
+            }
+            "mcp" => assert!(markdown.contains("mcp:tool(")),
+            "mcp-server" => {
+                assert!(markdown.contains("runvil mcp") && markdown.contains("tasks/get"));
+            }
+            "jobs" => {
+                assert!(markdown.contains("runvil_get_job") && markdown.contains("retry_key"));
+            }
+            "replay" => assert!(
+                markdown.contains("until_record") && markdown.contains("\"step\":\"effect\"")
+            ),
             "all" => assert_eq!(markdown.matches("## `engine/models`\n").count(), 1),
             _ => {}
         }
@@ -95,6 +140,7 @@ fn model_help_matches_cli_mcp_tool_and_resources() {
             json!({"uri":format!("runvil://docs/{topic}")}),
         );
         let text = tool["result"]["content"][0]["text"].as_str().unwrap();
+        assert_ne!(tool["result"]["isError"], true, "{tool}");
         assert_eq!(tool["result"]["structuredContent"]["markdown"], text);
         assert_eq!(resource["result"]["contents"][0]["text"], text);
         // The CLI terminates stdout with a newline if the renderer omitted it.
@@ -104,6 +150,7 @@ fn model_help_matches_cli_mcp_tool_and_resources() {
             "{topic}"
         );
     }
+    assert_help_redirects(&mut request);
     assert_live_model_selection(temp.path(), &mut request);
     assert_eq!(provider.chat_count(), 1);
     drop(stdin);
@@ -114,6 +161,56 @@ fn model_help_matches_cli_mcp_tool_and_resources() {
         .output()
         .unwrap();
     assert!(stopped.status.success());
+}
+
+fn assert_help_redirects(request: &mut impl FnMut(&str, Value) -> Value) {
+    let replay = request("resources/read", json!({"uri":"runvil://docs/replay"}));
+    let expected = &replay["result"]["contents"][0]["text"];
+    let aliases = [
+        "replay",
+        "step",
+        "continue",
+        "runvil_step",
+        "runvil_continue",
+        "runvil_replay",
+        "until_before",
+        "agent/replay",
+    ];
+    let page = request(
+        "tools/call",
+        json!({"name":"runvil_doc", "arguments":{"topics":aliases}}),
+    );
+    assert_eq!(&page["result"]["structuredContent"]["markdown"], expected);
+    for alias in aliases {
+        let resource = request(
+            "resources/read",
+            json!({"uri":format!("runvil://docs/{alias}")}),
+        );
+        assert_eq!(
+            &resource["result"]["contents"][0]["text"], expected,
+            "{alias}"
+        );
+    }
+    let miss = request(
+        "tools/call",
+        json!({"name":"runvil_doc","arguments":{"topics":["all","jobs","runvil_inspec"]}}),
+    );
+    assert_eq!(miss["result"]["isError"], true, "{miss}");
+    let link = &miss["result"]["content"][1];
+    assert_eq!(link["type"], "resource_link");
+    assert_eq!(link["uri"], "runvil://docs/index");
+    assert!(
+        miss["result"]["structuredContent"]
+            .get("markdown")
+            .is_none()
+    );
+    assert!(
+        miss["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("runvil_inspect"),
+        "{miss}"
+    );
 }
 
 fn assert_live_model_selection(dir: &Path, request: &mut impl FnMut(&str, Value) -> Value) {
@@ -180,34 +277,23 @@ fn check_implicit_recording(from_env: bool) {
     let mut bridge = command.spawn().unwrap();
     let mut stdin = bridge.stdin.take().unwrap();
     let mut stdout = BufReader::new(bridge.stdout.take().unwrap());
-    for frame in [
-        json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"protocolVersion":"2025-11-25"}}),
-        json!({"jsonrpc":"2.0", "method":"notifications/initialized"}),
-        json!({"jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{"name":"runvil_run", "arguments":args}}),
-    ] {
-        writeln!(stdin, "{frame}").unwrap();
-    }
-    stdin.flush().unwrap();
-    let response = loop {
-        let msg = read_json_line(&mut stdout);
-        if msg["id"] == 2 {
-            break msg;
-        }
-    };
+    initialize(&mut stdin, &mut stdout);
+    let run = json!({"jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{"name":"runvil_run", "arguments":args}});
+    let response = exchange(&mut stdin, &mut stdout, &run);
+    let payload = &response["result"]["structuredContent"];
     let replay = json!({"jsonrpc":"2.0", "id":3, "method":"tools/call", "params":{
-        "name":"runvil_replay", "arguments":{"run_id":1, "workdir":workdir, "offline":true, "wait_seconds":10}
+        "name":"runvil_replay", "arguments":{
+            "run_id":payload["run_id"], "journal":payload["journal"],
+            "workdir":workdir, "offline":true, "wait_seconds":10
+        }
     }});
-    writeln!(stdin, "{replay}").unwrap();
-    stdin.flush().unwrap();
-    let replayed = read_json_line(&mut stdout);
+    let replayed = exchange(&mut stdin, &mut stdout, &replay);
     fs::write(workdir.join("extra-test-marker.md"),
         "---\nname: fail\ndescription: Error\nrunvil: 0\n---\n\n## private-test-marker\n\n```lua\nerror(string.rep('x', 10000))\n```\n").unwrap();
     let failure = json!({"jsonrpc":"2.0", "id":4, "method":"tools/call", "params":{
         "name":"runvil_run", "arguments":{"prompt":"extra-test-marker.md","journal":expected,"workdir":workdir,"offline":true,"wait_seconds":10}
     }});
-    writeln!(stdin, "{failure}").unwrap();
-    stdin.flush().unwrap();
-    let failed = read_json_line(&mut stdout);
+    let failed = exchange(&mut stdin, &mut stdout, &failure);
     drop(stdin);
     let exit = bridge.wait().unwrap();
     let stopped = bin()
@@ -216,12 +302,15 @@ fn check_implicit_recording(from_env: bool) {
         .output()
         .unwrap();
     assert!(exit.success() && stopped.status.success());
-    let payload = &response["result"]["structuredContent"];
+    assert_eq!(payload["status"], "completed", "{response}");
+    assert!(payload["job_id"].is_string());
     assert_eq!(payload["run_id"], 1, "{response}");
     assert_eq!(payload["journal"], json!(expected), "{response}");
     assert!(expected.is_file());
     assert!(payload.get("note").is_none(), "{response}");
     let child = &replayed["result"]["structuredContent"];
+    assert_eq!(child["status"], "completed", "{replayed}");
+    assert_ne!(child["job_id"], payload["job_id"]);
     assert_eq!(child["journal"], json!(expected), "{replayed}");
     assert_eq!(child["run_id"], 2, "{replayed}");
     assert_eq!(child["output"], "hello", "{replayed}");
@@ -229,6 +318,8 @@ fn check_implicit_recording(from_env: bool) {
     let error = &failed["result"]["structuredContent"];
     assert_eq!(error["status"], "failed", "{failed}");
     assert_eq!(error["run_id"], 3, "{failed}");
+    assert!(error["diagnostic"]["code"].is_string());
+    assert!(error["next_step"].is_string());
     assert_eq!(error["diagnostic"]["facts"]["run_id"], 3);
     assert_eq!(error["journal"], json!(expected));
     assert!(error["job_id"].is_string());
@@ -269,44 +360,40 @@ fn stdio_bridge_autostarts_single_daemon_reuses_it_and_stops_cleanly() {
     let mut stdin1 = bridge1.stdin.take().unwrap();
     let mut stdout1 = BufReader::new(bridge1.stdout.take().unwrap());
 
-    // 1. initialize -> tools/list -> runvil_doc -> runvil_check -> runvil_run -> runvil_inspect
+    // 1. Negotiate the legacy session before pipelining independent requests.
+    let r1 = initialize(&mut stdin1, &mut stdout1);
     for msg in [
-        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}),
-        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
         json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "runvil_doc", "arguments": {"topics": ["cli"]}}}),
         json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "runvil_check", "arguments": {"prompt": prompt.to_string_lossy()}}}),
         json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "runvil_run", "arguments": {"prompt": prompt.to_string_lossy(), "input": "Ada", "offline": true, "wait_seconds": 10}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"runvil_open","arguments":{"directory":temp.path()}}}),
     ] {
         writeln!(stdin1, "{msg}").unwrap();
         stdin1.flush().unwrap();
     }
 
-    let r1 = read_json_line(&mut stdout1);
-    assert_eq!(r1["id"], 1);
-    assert_eq!(r1["result"]["protocolVersion"], "2025-11-25");
-
     let mut by_id = std::collections::BTreeMap::new();
-    for _ in 0..4 {
+    for _ in 0..5 {
         let frame = read_json_line(&mut stdout1);
         let id = frame["id"].as_i64().expect("id");
-        by_id.insert(id, frame);
+        assert!(by_id.insert(id, frame).is_none(), "duplicate reply to {id}");
     }
     let tools = by_id[&2]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), agent_host::operations().len());
+    for (tool, op) in tools.iter().zip(agent_host::operations()) {
+        assert_eq!(tool["name"], op.tool_name());
+        assert_eq!(tool["inputSchema"], op.input_schema(), "{}", op.name);
+    }
     let version = agent_host::DISPLAY_VERSION;
     assert_eq!(r1["result"]["serverInfo"]["version"], version);
     let doc = tools
         .iter()
         .find(|tool| tool["name"] == "runvil_doc")
         .unwrap();
-    assert!(doc["description"].as_str().unwrap().contains(version));
-    for name in [
-        "runvil_run",
-        "runvil_replay",
-        "runvil_step",
-        "runvil_continue",
-    ] {
+    assert!(doc["description"].as_str().unwrap().contains("topics"));
+    for name in ["runvil_run", "runvil_replay"] {
         let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
         assert_eq!(
             tool["inputSchema"]["properties"]["offline"]["type"],
@@ -320,26 +407,23 @@ fn stdio_bridge_autostarts_single_daemon_reuses_it_and_stops_cleanly() {
             .contains("runvil serve")
     );
     assert_eq!(by_id[&4]["result"]["structuredContent"]["ok"], true);
-    assert_eq!(
-        by_id[&5]["result"]["structuredContent"]["output"],
-        "MCP_HELLO:Ada"
+    let job = &by_id[&5]["result"]["structuredContent"];
+    assert_eq!(job["status"], "completed");
+    assert_eq!(job["output"], "MCP_HELLO:Ada");
+    let job_id = job["job_id"].as_str().unwrap();
+    let snapshot = &by_id[&6]["result"]["structuredContent"];
+    assert_eq!(snapshot["prompts"], json!(["hello.md"]));
+    let workspace_id = snapshot["workspace_id"].as_str().unwrap();
+    let rejected = exchange(
+        &mut stdin1,
+        &mut stdout1,
+        &json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"runvil_inspect","arguments":{}}}),
     );
-
-    writeln!(
-        stdin1,
-        "{}",
-        json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "runvil_inspect", "arguments": {}}})
-    )
-    .unwrap();
-    stdin1.flush().unwrap();
-    let r6 = read_json_line(&mut stdout1);
-    assert_eq!(r6["id"], 6);
-    assert!(
-        !r6["result"]["structuredContent"]["jobs"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    assert_eq!(rejected["result"]["isError"], true, "{rejected}");
+    let error = &rejected["result"]["structuredContent"];
+    assert_eq!(error["diagnostic"]["code"], "cli.usage");
+    assert!(error.get("jobs").is_none());
+    assert!(!rejected.to_string().contains(job_id));
 
     // Close stdin -> bridge exits cleanly while detached daemon stays alive!
     drop(stdin1);
@@ -360,15 +444,7 @@ fn stdio_bridge_autostarts_single_daemon_reuses_it_and_stops_cleanly() {
         .unwrap();
     let mut stdin2 = bridge2.stdin.take().unwrap();
     let mut stdout2 = BufReader::new(bridge2.stdout.take().unwrap());
-    writeln!(
-        stdin2,
-        "{}",
-        json!({"jsonrpc": "2.0", "id": 99, "method": "ping"})
-    )
-    .unwrap();
-    stdin2.flush().unwrap();
-    let pong = read_json_line(&mut stdout2);
-    assert_eq!(pong["id"], 99);
+    assert_modern_bridge(&mut stdin2, &mut stdout2, job_id, workspace_id);
     drop(stdin2);
     assert_eq!(bridge2.wait().unwrap().code(), Some(0));
 
@@ -394,4 +470,77 @@ fn stdio_bridge_autostarts_single_daemon_reuses_it_and_stops_cleanly() {
         serde_json::from_str(&String::from_utf8(stop_out.stdout).unwrap()).unwrap();
     assert_eq!(stop_val["stopped"], true);
     assert!(!run_dir.join("daemon.json").exists());
+}
+
+fn assert_modern_bridge(
+    stdin: &mut ChildStdin,
+    stdout: &mut BufReader<ChildStdout>,
+    job_id: &str,
+    workspace_id: &str,
+) {
+    let mut request = |id: &str, method: &str, mut params: Value| {
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+            "io.modelcontextprotocol/clientInfo":{"name":"stdio-tests","version":"1.0"},
+            "io.modelcontextprotocol/clientCapabilities":{}
+        });
+        let frame = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        exchange(stdin, stdout, &frame)["result"].take()
+    };
+    // No initialize or discovery. The first frame must reach the existing
+    // daemon with its string ID, request metadata and original arguments.
+    let recovered = request(
+        "lookup",
+        "tools/call",
+        json!({"name":"runvil_get_job","arguments":{"job_id":job_id}}),
+    );
+    assert_eq!(recovered["structuredContent"]["job_id"], job_id);
+    assert_eq!(recovered["structuredContent"]["output"], "MCP_HELLO:Ada");
+    let run = request(
+        "snapshot",
+        "tools/call",
+        json!({"name":"runvil_run","arguments":{
+            "workspace_id":workspace_id,"prompt":"hello.md","input":"Lin","offline":true
+        }}),
+    );
+    assert_eq!(run["structuredContent"]["output"], "MCP_HELLO:Lin", "{run}");
+    let closed = request(
+        "close",
+        "tools/call",
+        json!({"name":"runvil_close","arguments":{"workspace_id":workspace_id}}),
+    );
+    assert_eq!(closed["structuredContent"]["closed"], true);
+    let discovery = request("discovery", "server/discover", json!({}));
+    assert!(
+        discovery["supportedVersions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("2026-07-28"))
+    );
+    let guide = request(
+        "tool",
+        "tools/call",
+        json!({"name":"runvil_doc","arguments":{"topics":["runvil_replay"]}}),
+    );
+    let resource = request(
+        "resource",
+        "resources/read",
+        json!({"uri":"runvil://docs/replay"}),
+    );
+    assert!(
+        guide["structuredContent"]["markdown"].is_string(),
+        "{guide}"
+    );
+    assert_eq!(
+        guide["structuredContent"]["markdown"],
+        resource["contents"][0]["text"]
+    );
+    // Ping belongs to handshake-based revisions. Use an ordinary modern
+    // request to prove the same bridge remains usable after discovery.
+    let tools = request("after-discovery", "tools/list", json!({}));
+    assert_eq!(tools["resultType"], "complete");
+    assert_eq!(
+        tools["tools"].as_array().unwrap().len(),
+        agent_host::operations().len()
+    );
 }

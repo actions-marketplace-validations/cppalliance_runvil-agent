@@ -10,6 +10,7 @@
 
 mod auth_cmd;
 mod cli;
+mod daemon_cmd;
 mod diagnostics;
 mod inspect;
 mod mcp_cmd;
@@ -70,9 +71,9 @@ fn main() -> ExitCode {
 }
 
 async fn dispatch(outcome: ParseOutcome) -> ExitCode {
-    let app = SharedRuntime::new();
     match outcome {
         ParseOutcome::Help(_) => ExitCode::SUCCESS,
+        ParseOutcome::Daemon(args) => daemon_cmd::execute(*args).await,
         ParseOutcome::Mcp(args) => {
             let redactor = Redactor::from_env(None);
             match mcp_cmd::execute_mcp(*args).await {
@@ -99,7 +100,7 @@ async fn dispatch(outcome: ParseOutcome) -> ExitCode {
         }
         ParseOutcome::HelpModel => {
             let Ok(res) = tokio::task::spawn_blocking(move || {
-                app.render_help(&PluginOptions::default(), &[])
+                SharedRuntime::new().render_help(&PluginOptions::default(), &[])
             })
             .await
             else {
@@ -116,8 +117,10 @@ async fn dispatch(outcome: ParseOutcome) -> ExitCode {
             let plugins = args.plugin_options();
             let topics = args.topics;
             let error_format = args.error_format;
-            let Ok(res) =
-                tokio::task::spawn_blocking(move || app.render_help(&plugins, &topics)).await
+            let Ok(res) = tokio::task::spawn_blocking(move || {
+                SharedRuntime::new().render_help(&plugins, &topics)
+            })
+            .await
             else {
                 return diagnostics::exit_code(ExitKind::Runtime);
             };
@@ -160,12 +163,11 @@ async fn dispatch(outcome: ParseOutcome) -> ExitCode {
             request,
             no_keyring,
             error_format,
-        } => run_with_credentials(&app, *request, no_keyring, error_format).await,
+        } => run_with_credentials(*request, no_keyring, error_format).await,
     }
 }
 
 async fn run_with_credentials(
-    runtime: &SharedRuntime,
     request: RunRequest,
     no_keyring: bool,
     error_format: ErrorFormat,
@@ -200,7 +202,7 @@ async fn run_with_credentials(
         && request.journal.replay.is_none()
         && request.input != Some(agent_host::InputSource::Stdin))
     .then(|| request.clone());
-    let runtime = runtime.clone().with_run_credentials(no_keyring, None);
+    let runtime = SharedRuntime::new().with_run_credentials(no_keyring, None);
 
     match run_once(&runtime, request).await {
         Ok(outcome) => finish_run(Ok(outcome), error_format),

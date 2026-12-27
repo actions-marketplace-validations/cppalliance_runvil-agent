@@ -2,14 +2,12 @@
 
 use std::fmt::Write as _;
 
-use agent_host::Redactor;
-use runvil::harness::RecordKind;
-use runvil_journal::{
-    MaterializedFiles, RunInfo, RunUsageReport, SectionSpan, StoredRecord, TokenTotals,
-};
+use agent_host::{InspectReport, Redactor};
+use runvil_journal::{RunInfo, RunUsageReport, TokenTotals};
+use runvil_types::InferenceMetrics;
 use serde_json::Value;
 
-use super::{InspectView, table};
+use super::table;
 use crate::cli::InspectArgs;
 
 pub(super) fn format_recorded_run_line(run_id: i64, usage: Option<&TokenTotals>) -> String {
@@ -56,48 +54,79 @@ pub(super) fn render_runs_text(runs: &[RunInfo], redactor: &Redactor) -> String 
 
 pub(super) fn render_inspect_text(
     args: &InspectArgs,
-    view: &InspectView<'_>,
+    view: &InspectReport,
     redactor: &Redactor,
 ) -> String {
     let mut out = String::new();
     write_header(&mut out, args, view);
 
-    let summary_only = !args.usage
-        && args.top.is_none()
-        && args.diff.is_none()
-        && !args.events
-        && !args.effects
-        && !args.store
-        && !args.vfs;
+    let summary_only = !view.include_calls
+        && view.top.is_none()
+        && view.diff_base.is_none()
+        && ![
+            "events",
+            "effects",
+            "stores",
+            "vfs",
+            "store_file",
+            "vfs_file",
+        ]
+        .iter()
+        .any(|name| view.fields.contains_key(*name));
 
-    write_usage_sections(&mut out, args, view, summary_only);
+    write_usage_sections(&mut out, view, summary_only);
 
     if summary_only {
-        write_summary_blocks(&mut out, view.timeline, view.files, args.task_id.as_deref());
+        write_summary_blocks(&mut out, view);
     }
-    if args.events {
-        write_events(&mut out, view.stored_records, args.task_id.as_deref());
+    for key in ["events", "effects"] {
+        if let Some(window) = view.fields.get(key) {
+            write_record_window(&mut out, key, window);
+        }
     }
-    if args.effects {
-        write_effects(&mut out, view.stored_records, args.task_id.as_deref());
-    }
-    write_stores_and_vfs(&mut out, args, view.files);
+    write_stores_and_vfs(&mut out, view);
 
-    if let Some((dir, exported)) = view.dumped {
+    if let Some(failure) = view.fields.get("failure") {
+        write_recovery(&mut out, view, failure);
+    }
+    if let Some(dumped) = view.fields.get("dumped") {
         let _ = write!(
             out,
             "\n\ndumped: {} files to {}",
-            exported.len(),
-            dir.display()
+            dumped["files"].as_array().map_or(0, Vec::len),
+            dumped["dir"].as_str().unwrap_or_default()
         );
     }
 
     redactor.redact_str(&out).into_owned()
 }
 
-fn write_header(out: &mut String, args: &InspectArgs, view: &InspectView<'_>) {
-    let info = view.info;
-    let usage = view.usage;
+fn write_recovery(out: &mut String, view: &InspectReport, failure: &Value) {
+    let id = view.info.id.get();
+    let journal = view.fields["journal"].as_str().unwrap_or_default();
+    if let Some(section) = failure["failing_section"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        && let Some(task) = failure["failing_task"].as_str()
+        && let Some(n) = failure["occurrence"].as_u64()
+    {
+        let _ = write!(
+            out,
+            "\n\nrecovery: runvil replay {id} --journal \"{journal}\" --prompt \"path/to/edited.md\" \
+             --until-before {section:?} --until-task {task} --occurrence {n}\n  \
+             Replace the prompt path. Live work can repeat writes."
+        );
+    } else {
+        let _ = write!(
+            out,
+            "\n\nrecovery: runvil inspect {id} --journal \"{journal}\" --events --tail 10"
+        );
+    }
+}
+
+fn write_header(out: &mut String, args: &InspectArgs, view: &InspectReport) {
+    let info = &view.info;
+    let usage = &view.usage;
     let _ = write!(
         out,
         "run {} [{}]\n  prompt: {}\n  records: {}",
@@ -107,7 +136,7 @@ fn write_header(out: &mut String, args: &InspectArgs, view: &InspectView<'_>) {
         info.record_count
     );
     if args.at.is_some() {
-        let _ = write!(out, "\n  at: record {}", view.stored_records.len());
+        let _ = write!(out, "\n  at: record {}", view.cutoff);
     }
     if let Some(ref task) = args.task_id {
         let _ = write!(out, "\n  task: {task}");
@@ -135,15 +164,10 @@ fn write_header(out: &mut String, args: &InspectArgs, view: &InspectView<'_>) {
     }
 }
 
-fn write_usage_sections(
-    out: &mut String,
-    args: &InspectArgs,
-    view: &InspectView<'_>,
-    summary_only: bool,
-) {
-    let usage = view.usage;
-    let show_usage_table = args.usage
-        || args.diff.is_some()
+fn write_usage_sections(out: &mut String, view: &InspectReport, summary_only: bool) {
+    let usage = &view.usage;
+    let show_usage_table = view.include_calls
+        || view.diff_base.is_some()
         || (summary_only && (usage.totals.calls > 0 || usage.totals.failed_calls > 0));
     if show_usage_table {
         out.push_str("\n\nusage:");
@@ -157,8 +181,7 @@ fn write_usage_sections(
         }
     }
 
-    if let Some(top_n) = args.top {
-        let ranked = super::rank_top_calls(&usage.calls, top_n.get());
+    if let Some(ranked) = view.top_calls() {
         if ranked.is_empty() {
             out.push_str("\n\ntop calls:\n  (no model calls)");
         } else {
@@ -172,25 +195,15 @@ fn write_usage_sections(
         }
     }
 
-    if let Some((base_id, base_usage)) = view.diff_base {
+    if let Some((base_id, base_usage)) = &view.diff_base {
         let _ = write!(out, "\n\ndiff vs run {}:\n", base_id.get());
-        out.push_str(&table::render_usage_diff_text(usage, base_usage));
+        out.push_str(&table::render_usage_diff_text(view, base_usage));
     }
 }
 
-fn write_summary_blocks(
-    out: &mut String,
-    timeline: &[SectionSpan],
-    files: &MaterializedFiles,
-    task_filter: Option<&str>,
-) {
+fn write_summary_blocks(out: &mut String, view: &InspectReport) {
     out.push_str("\n\nsections:");
-    let mut any_span = false;
-    for span in timeline {
-        if !super::task_matches(task_filter, &span.task_id) {
-            continue;
-        }
-        any_span = true;
+    for span in &view.timeline {
         let name = super::section_display_name(&span.section);
         let _ = write!(out, "\n  [{}..", span.start_seq);
         if let Some(end_seq) = span.end_seq {
@@ -204,99 +217,90 @@ fn write_summary_blocks(
             span.task_id, span.model_rounds, span.tool_calls, span.store_writes
         );
     }
-    if !any_span {
+    if view.timeline.is_empty() {
         out.push_str("\n  (none)");
     }
 
     out.push_str("\n\nfiles:");
     let mut any_file = false;
-    for (chain, entries) in &files.stores {
-        for (path, bytes) in entries {
+    for (chain, files) in entries(&view.fields["store_index"]) {
+        for (path, bytes) in entries(files) {
             any_file = true;
-            let _ = write!(out, "\n  store/{chain}/{path} ({} bytes)", bytes.len());
+            let _ = write!(out, "\n  store/{chain}/{path} ({bytes} bytes)");
         }
     }
-    for (path, bytes) in &files.vfs {
+    for (path, bytes) in entries(&view.fields["vfs_index"]) {
         any_file = true;
-        let _ = write!(out, "\n  vfs/{path} ({} bytes)", bytes.len());
+        let _ = write!(out, "\n  vfs/{path} ({bytes} bytes)");
     }
     if !any_file {
         out.push_str("\n  (none)");
     }
 }
 
-fn write_events(out: &mut String, stored_records: &[StoredRecord], task_filter: Option<&str>) {
-    out.push_str("\n\nevents:");
-    for (seq, sr) in stored_records.iter().enumerate() {
-        let record = &sr.record;
-        if record.kind != RecordKind::Event || !super::task_matches(task_filter, &record.task_id) {
-            continue;
-        }
-        let kind = record
-            .payload
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("event");
-        let section = record
-            .payload
-            .get("section")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let preview = format_preview(&record.payload.to_string(), 240);
-        let _ = write!(
-            out,
-            "\n  #{seq:<4} task={} {kind} section={section:?} {preview}",
-            record.task_id
-        );
-    }
+fn entries(value: &Value) -> impl Iterator<Item = (&String, &Value)> {
+    value.as_object().into_iter().flatten()
 }
 
-fn write_effects(out: &mut String, stored_records: &[StoredRecord], task_filter: Option<&str>) {
-    out.push_str("\n\neffects:");
-    for (seq, sr) in stored_records.iter().enumerate() {
-        let record = &sr.record;
-        if !matches!(record.kind, RecordKind::Effect | RecordKind::Answer)
-            || !super::task_matches(task_filter, &record.task_id)
-        {
-            continue;
-        }
-        let label = if record.kind == RecordKind::Effect {
-            "EFFECT"
+fn write_record_window(out: &mut String, key: &str, window: &Value) {
+    let _ = write!(out, "\n\n{key}:");
+    for row in window["records"].as_array().into_iter().flatten() {
+        let seq = row["seq"].as_u64().unwrap_or_default();
+        let task = row["task_id"].as_str().unwrap_or_default();
+        let payload = &row["payload"];
+        let _ = write!(out, "\n  #{seq:<4} task={task} ");
+        if key == "events" {
+            let kind = payload["kind"].as_str().unwrap_or("event");
+            let section = payload["section"].as_str().unwrap_or_default();
+            let preview = format_preview(&payload.to_string(), 240);
+            let _ = write!(out, "{kind} section={section:?} {preview}");
         } else {
-            "ANSWER"
-        };
-        let metrics_tag = format_effect_metrics_tag(sr);
-        let preview = format_preview(&record.payload.to_string(), 320);
-        let _ = write!(
-            out,
-            "\n  #{seq:<4} task={} {label} seq={}{metrics_tag} {preview}",
-            record.task_id, record.task_seq
-        );
+            let label = if row["kind"] == "effect" {
+                "EFFECT"
+            } else {
+                "ANSWER"
+            };
+            let metrics_tag = format_effect_metrics_tag(&row["metrics"]);
+            let preview = format_preview(&payload.to_string(), 320);
+            let _ = write!(
+                out,
+                "{label} seq={}{metrics_tag} {preview}",
+                row["task_seq"]
+            );
+        }
+    }
+    if let Some(next) = window["next_from_seq"].as_u64() {
+        let _ = write!(out, "\n  more {key}: use --from-seq {next}");
     }
 }
 
-fn write_stores_and_vfs(out: &mut String, args: &InspectArgs, files: &MaterializedFiles) {
-    if args.store {
+fn write_stores_and_vfs(out: &mut String, view: &InspectReport) {
+    if let Some(stores) = view.fields.get("stores") {
         out.push_str("\n\nstore:");
-        if files.stores.is_empty() {
+        if stores.as_object().is_none_or(serde_json::Map::is_empty) {
             out.push_str("\n  (empty)");
-        } else {
-            for (chain, entries) in &files.stores {
-                for (path, bytes) in entries {
-                    append_file_dump(out, "store", Some(chain), path, bytes);
-                }
+        }
+        for (chain, files) in entries(stores) {
+            for (path, file) in entries(files) {
+                append_file_dump(out, &format!("store/{chain}/{path}"), file);
             }
         }
     }
 
-    if args.vfs {
+    if let Some(vfs) = view.fields.get("vfs") {
         out.push_str("\n\nvfs:");
-        if files.vfs.is_empty() {
+        if vfs.as_object().is_none_or(serde_json::Map::is_empty) {
             out.push_str("\n  (empty)");
-        } else {
-            for (path, bytes) in &files.vfs {
-                append_file_dump(out, "vfs", None, path, bytes);
-            }
+        }
+        for (path, file) in entries(vfs) {
+            append_file_dump(out, &format!("vfs/{path}"), file);
+        }
+    }
+    for (key, root) in [("store_file", "store"), ("vfs_file", "vfs")] {
+        if let Some(file) = view.fields.get(key) {
+            let path = file["path"].as_str().unwrap_or_default();
+            out.push('\n');
+            append_file_dump(out, &format!("{root}/{path}"), file);
         }
     }
 }
@@ -378,8 +382,8 @@ fn format_token_io(totals: &TokenTotals) -> (String, String) {
     (in_part, out_part)
 }
 
-fn format_effect_metrics_tag(stored: &StoredRecord) -> String {
-    let Some(metrics) = stored.metrics() else {
+fn format_effect_metrics_tag(raw: &Value) -> String {
+    let Ok(metrics) = serde_json::from_value::<InferenceMetrics>(raw.clone()) else {
         return String::new();
     };
     let mut parts = Vec::with_capacity(5);
@@ -414,20 +418,18 @@ fn format_effect_metrics_tag(stored: &StoredRecord) -> String {
     }
 }
 
-fn append_file_dump(out: &mut String, root: &str, chain: Option<&str>, path: &str, bytes: &[u8]) {
-    if let Some(chain) = chain {
-        let _ = write!(
-            out,
-            "\n--- {root}/{chain}/{path} ({} bytes) ---\n",
-            bytes.len()
-        );
-    } else {
-        let _ = write!(out, "\n--- {root}/{path} ({} bytes) ---\n", bytes.len());
-    }
-    if let Ok(text) = std::str::from_utf8(bytes) {
+fn append_file_dump(out: &mut String, path: &str, file: &Value) {
+    let bytes = file.get("bytes").unwrap_or(&file["total_bytes"]);
+    let _ = write!(out, "\n--- {path} ({bytes} bytes) ---\n");
+    if let Some(text) = file["text"].as_str() {
         out.push_str(text);
+        if file["truncated"] == true {
+            out.push_str("\n<truncated>");
+        }
+    } else if file["binary"] == true {
+        let _ = write!(out, "<binary {bytes} bytes>");
     } else {
-        let _ = write!(out, "<binary {} bytes>", bytes.len());
+        out.push_str("[REDACTED]");
     }
     if !out.ends_with('\n') {
         out.push('\n');

@@ -1,10 +1,6 @@
 # Operating `runvil` (Model Entry Card)
 
-For one file pass `prompt` to `runvil_run`. For inline Markdown pass `source` alone or pipe it to `runvil -`. For a collection, read `runvil_doc` with `{"topics":["workspaces"]}` or `runvil doc workspaces`. Save the Markdown files, then call `runvil_open` with `directory`. Pass the returned `workspace` to `runvil_get_workspace`. Send that same ID and a listed `prompt` to both `runvil_check` and `runvil_run`. Finish with `runvil_close`. A CLI invocation can use `runvil --workspace ./greetings main.md --offline`.
-
-Use `runvil --version` or `runvil -V` to check the Agent version and UTC build time. MCP clients can read both in `serverInfo.version` and the `runvil_doc` tool description.
-
-Save as `hello.md`.
+Save as `hello.md`. Every linked prompt needs `runvil: 0`.
 
 ````markdown
 ---
@@ -28,40 +24,15 @@ return prose
 ```
 ````
 
-```sh
-runvil hello.md --input Ada --check --error-format json
-runvil hello.md --input Ada --offline
-```
+Expect **Hello, Ada!** Choose one:
 
-This prints `Hello, Ada!`. `var` survives section changes. Every linked prompt needs `runvil: 0`.
+- Local: `runvil hello.md --input Ada --offline`
+- Daemon: `runvil daemon run hello.md --input Ada --offline`
+- MCP: `runvil_run({"prompt":"hello.md","input":"Ada","offline":true})` with a path the daemon can read. For inline Markdown use `source` instead of `prompt`.
 
-Use `runvil models` for IDs. Live runs need `--model endpoint/model`, `RUNVIL_MODEL` or a role binding such as `--role fast=gemini/gemini-2.5-flash`. For `web/search`, set `BRAVE_API_KEY` or use `runvil auth set brave`. `--offline` disables live inference and Brave search.
+To validate only, use `runvil hello.md --check` or `runvil_check({"prompt":"hello.md"})`. Offline runs execute Lua and can write files.
 
-Use one Agent process at a time to edit credentials. Save the server address and replacement key together. Done waits for pending saves. A fresh CLI launch or a daemon restart picks up the changes. Manage outbound MCP servers in the `runvil auth` **MCP Servers** tab (or search and prefill from **MCP Registry**). `~/.runvil/mcp.json` is no longer loaded automatically; set `RUNVIL_MCP_CONFIG` to keep using a JSON file instead of keystore entries. Disabled servers are excluded from startup and cannot be selected by a workspace manifest.
+Try `runvil doc replay` or `runvil_doc({"topics":["replay"]})` to pause and edit this example. To inspect a pause before cleanup, pass `run.paused_at_seq` from inspection JSON to `--at`, or `pause_seq` from the job to `at`.
 
-Use **Execution limits** on a server to save timeouts, call concurrency, queue capacity and result size. Blank fields use defaults. Set a concurrency limit before adding queue slots. Save and restart the daemon to apply changes.
-
-For a remote job that must survive a restart, the operator can set `RUNVIL_MCP_TASK_DIR` to a private absolute directory outside mounted workdirs. Call `mcp/start_task` once from Lua. If it returns a local `reference`, pass it to `mcp/resume_task` in a new run in the same workspace. Retry polling with the reference after a timeout. Check remote state before repeating a submission.
-
-Replay reuses recorded answers. New calls use the current models, roles and search service, including the current CLI rate or running server’s startup rate. Earlier conversation content can reach the current provider. Check each round’s `attribution` in inspection to see which provider and model answered.
-
-With `uses: [rag]`, create a shared index before research tasks, add fetched pages and keep each receipt ID. Query with that ID when checking a citation. See `runvil doc rag`. The journal retains source text and results. Lexical mode needs no model. For live hybrid retrieval, Agent uses a local CPU library and a verified cache at `~/.runvil/embeddings`. Online startup verifies and downloads the model in the background. Semantic and hybrid work waits for verification. `RUNVIL_ONNX_RUNTIME` and `RUNVIL_EMBEDDINGS_DIR` override the absolute paths. Preinstall assets before an offline run.
-
-For Hugging Face asset access, open `runvil auth --focus hf` or use `runvil auth set hf` and `runvil auth test hf`. Public downloads need no token. Set `HF_TOKEN` and optionally `HF_ENDPOINT` for a Hub mirror. Never include a token in a prompt or URL.
-
-Check `runvil doc engine/models` or `runvil://docs/engine/models` before requesting Lua `effort` or `thinking_budget`. Support depends on the deployment. `max_tokens` caps generation per call.
-
-Use `runvil models --provider openai` to see both routes. Select `openai-responses/gpt-5.4-mini` for Responses with reasoning and function tools or `openai/gpt-5.4-mini` for Chat Completions. Both share the OpenAI credential. A custom Responses endpoint uses `runvil auth add-endpoint ID --url URL --dialect openai-responses`.
-
-Record and inspect with the returned ID:
-
-```sh
-runvil hello.md --input Ada --offline --journal runs.db --stop-after Prepare
-runvil inspect 1 --journal runs.db --manifest --rounds --json
-runvil continue 1 --journal runs.db --offline
-```
-
-Use `--at N` with `run.paused_at_seq` to exclude cleanup. `--details --json` shows requested and resolved settings when recorded. Protect journals. Follow child IDs. `--offline` still permits tools and writes. See `runvil doc cli` for replay and `runvil doc engine/language` for syntax.
-
----
+For syntax request `engine/language`, for a directory `workspaces`, for a lost reply `jobs`.
 

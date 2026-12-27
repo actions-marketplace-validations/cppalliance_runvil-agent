@@ -111,7 +111,7 @@ impl Daemon {
     }
 
     async fn call(&mut self, name: &str, mut args: Value) -> Value {
-        if name != "runvil_open" {
+        if matches!(name, "runvil_run" | "runvil_replay" | "runvil_inspect") {
             args["journal"] = json!(self.journal);
         }
         self.id += 1;
@@ -123,12 +123,21 @@ impl Daemon {
             body["status"] == "failed",
             "{name}: {body}"
         );
+        if matches!(name, "runvil_run" | "runvil_replay") {
+            assert!(body["job_id"].is_string(), "{body}");
+            if body["status"] == "failed" {
+                assert!(body["diagnostic"]["code"].is_string(), "{body}");
+            } else {
+                assert_eq!(body["journal"], json!(self.journal), "{body}");
+                assert!(body["run_id"].is_u64(), "{body}");
+            }
+        }
         body
     }
 
     async fn rounds(&mut self, job: &Value, mut window: Value) -> Value {
         window["run_id"] = job["run_id"].clone();
-        window["view"] = json!("rounds");
+        window["rounds"] = json!(true);
         self.call("runvil_inspect", window).await["rounds"].take()
     }
 }
@@ -211,9 +220,10 @@ async fn only_the_unanswered_parallel_call_uses_the_current_role() {
     let effects = server
         .call(
             "runvil_inspect",
-            json!({"run_id":parent["run_id"], "view":"effects"}),
+            json!({"run_id":parent["run_id"], "effects":true, "rounds":true}),
         )
         .await;
+    assert_eq!(effects["rounds"]["returned"], 2);
     let chats: Vec<_> = effects["effects"]["records"]
         .as_array()
         .expect("effects")
@@ -233,7 +243,7 @@ async fn only_the_unanswered_parallel_call_uses_the_current_role() {
     assert_eq!(retry["task_id"], pending["task_id"]);
     assert_eq!(retry["effect_id"], pending["effect_id"]);
     let cut = &pending["seq"];
-    let mut fork = json!({"run_id":parent["run_id"], "until_seq":cut});
+    let mut fork = json!({"run_id":parent["run_id"], "until_record":cut});
     let child = server.call("runvil_replay", fork.clone()).await;
     assert_eq!(child["output"], expected, "{child}");
     assert_eq!(
@@ -277,7 +287,7 @@ async fn check_replay_guards(server: &mut Daemon, root: &Path, source: &str, mut
         fs::write(root.join("flow.md"), edit).expect("edit");
         let changed = server.call("runvil_open", open.clone()).await;
         let mut edited = args.clone();
-        edited["workspace"] = changed["workspace"].clone();
+        edited["workspace_id"] = changed["workspace_id"].clone();
         edited["prompt"] = json!("flow.md");
         let rejected = server.call("runvil_replay", edited).await;
         assert!(
@@ -288,7 +298,7 @@ async fn check_replay_guards(server: &mut Daemon, root: &Path, source: &str, mut
     // Use the archived sources again, but change the file grant alone.
     fs::write(root.join("runvil.toml"), "[files]\nread = ['out']\n").expect("narrow grant");
     let changed = server.call("runvil_open", open).await;
-    args["workspace"] = changed["workspace"].clone();
+    args["workspace_id"] = changed["workspace_id"].clone();
     let denied = server.call("runvil_replay", args).await;
     assert!(
         denied.to_string().contains("workspace permissions changed"),
@@ -333,7 +343,7 @@ async fn search_continuation_uses_the_new_daemon_and_preserves_workspace_grants(
         .call(
             "runvil_run",
             json!({
-                "workspace":workspace["workspace"], "workdir":root, "prompt":"flow.md",
+                "workspace_id":workspace["workspace_id"], "workdir":root, "prompt":"flow.md",
                 "roles":{"fast":"old-ep/former"}
             }),
         )
@@ -362,7 +372,7 @@ async fn search_continuation_uses_the_new_daemon_and_preserves_workspace_grants(
     fs::write(current.join("credentials.vault.toml"), "[").expect("break vault");
     let workspace = server.call("runvil_open", open).await;
     let mut args = json!({
-        "workspace":workspace["workspace"], "workdir":root, "run_id":parent["run_id"]
+        "workspace_id":workspace["workspace_id"], "workdir":root, "run_id":parent["run_id"]
     });
     let copy = server.call("runvil_replay", args.clone()).await;
     assert_eq!(copy["output"], parent["output"], "{copy}");
@@ -414,17 +424,25 @@ async fn step_and_continue_apply_request_overrides_only_to_new_calls() {
     assert_eq!(parent["status"], "paused", "{parent}");
     let step = server
         .call(
-            "runvil_step",
+            "runvil_replay",
             json!({
-                "run_id":parent["run_id"], "model":"new-ep/middle"
+                "run_id":parent["run_id"], "step":"section", "model":"new-ep/middle"
             }),
         )
         .await;
     assert_eq!(step["status"], "paused", "{step}");
     assert_eq!(step["section"], "Middle");
+    assert_eq!(step["parent_run_id"], parent["run_id"]);
+    assert!(step["pause_seq"].is_u64());
+    assert!(
+        step["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("runvil_replay")
+    );
     let done = server
         .call(
-            "runvil_continue",
+            "runvil_replay",
             json!({
                 "run_id":step["run_id"], "roles":{"fast":"new-ep/final"}
             }),
@@ -438,6 +456,29 @@ async fn step_and_continue_apply_request_overrides_only_to_new_calls() {
             "/new-ep/v1/chat/completions middle two",
             "/new-ep/v1/chat/completions final three",
         ]
+    );
+    // Fork again from the same pause. The effect step saves the answer, so
+    // continuing the new child offline must not contact the provider again.
+    let effect = server
+        .call(
+            "runvil_replay",
+            json!({
+                "run_id":step["run_id"], "step":"effect", "roles":{"fast":"new-ep/effect"}
+            }),
+        )
+        .await;
+    assert_eq!(effect["status"], "paused", "{effect}");
+    assert_eq!(effect["parent_run_id"], step["run_id"]);
+    let resumed = server
+        .call(
+            "runvil_replay",
+            json!({"run_id":effect["run_id"], "offline":true}),
+        )
+        .await;
+    assert_eq!(resumed["output"], "former:middle:effect", "{resumed}");
+    assert_eq!(
+        calls.try_iter().collect::<Vec<_>>(),
+        ["/new-ep/v1/chat/completions effect three"]
     );
     server.handle.shutdown().await;
     mock.stop();

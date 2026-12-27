@@ -13,9 +13,13 @@ The repository is a Cargo workspace (`members = ["crates/*"]`, `resolver = "3"`)
 - `crates/agent-auth`: re-exports Core's `runvil-keys` store and provider catalog. Keep persistence, keyring and vault formats, and the `runvil:config` codec in Core. Agent owns live model discovery, credential verification, OpenRouter OAuth PKCE and the local Credentials Console. Depends on zero workspace crates and forbids `clap`.
 - `crates/agent-host`: headless execution host (prompt/plugin discovery, input `args` validation, `Redactor`, JSONL `TraceRecorder`, `SharedRuntime` shared Core broker and journal lock guard, `RunCancel`/`RunProgress`, shared `Diagnostic` + fix hints, windowed journal JSON forensics, and direct provider and Brave routing). Exposes a pure single-item `pub use` facade in `src/lib.rs`, depends on zero workspace crates, and forbids `clap`.
 - `crates/agent-service`: loopback daemon discovery (`daemon.json` with active-job-safe forward-only `build_id` upgrades), stale-reclaiming `daemon.lock`, raw `TcpStream` HTTP/1.1 `/health` + `/internal/shutdown` probes, zero-flash detached auto-start, and Windows/macOS/Linux OS user logon services. Exposes a pure `pub use` facade in `src/lib.rs`, depends on zero workspace crates, and forbids `clap`, `reqwest`, and `hyper`.
-- `crates/agent-mcp`: localhost `127.0.0.1` `hyper` Streamable HTTP MCP daemon (`/mcp`, `/health`, `/internal/shutdown`), multi-hour detached `JobRegistry`, 12 sorted tools + `runvil://` resources + MCP `tasks/*`, and lightweight `stdio`-to-HTTP bridge (`runvil mcp`). Exposes a pure `pub use` facade in `src/lib.rs` and forbids `clap` and direct plugin dependencies.
+- `crates/agent-mcp`: loopback daemon and stdio bridge. Exposes a pure `pub use` facade in `src/lib.rs` and forbids `clap` and direct Plugin dependencies.
 - `crates/runvil-agent`: binary-only CLI shell (`src/main.rs` with private `auth_cmd`, `cli`, `diagnostics`, `inspect`, and `mcp_cmd` modules, zero `src/lib.rs` surface). Sole crate permitted to depend on `clap`; plugins stay quarantined inside `agent-host`.
 - `crates/build-checks`: structural `#[test]` suite verifying the dependency matrix, pure re-export `src/lib.rs` facades (`agent-host`, `agent-service`, `agent-mcp`), `[lints] workspace = true` inheritance, `//! ## Invariants` headers, and type-size limits (**25** inherent methods and **12** named fields, apart from documented CLI flag tables in `ALLOWED`). Functions stay within **100** lines and **7** arguments (`clippy.toml`).
+
+## MCP ownership
+
+rmcp owns MCP negotiation, capabilities, transport framing, message and content types, serialization, protocol errors and notifications. Runvil owns the daemon, stdio bridge routing, tool behavior and presentation, workspace access, resource limits and each job’s execution, cancellation, recording, replay and retention.
 
 ## Model selection and replay
 

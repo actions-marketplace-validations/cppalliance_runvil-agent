@@ -2,52 +2,39 @@
 //! `resources/read`) backed by `PluginSet::help`, `docs/model-card.md`, and
 //! masked `agent-auth` role/provider status.
 
-use agent_host::{PluginOptions, SharedRuntime};
-use serde_json::{Value, json};
+use agent_host::{Diagnostic, PluginOptions, Redactor, SharedRuntime};
+use rmcp::model::{Resource, ResourceTemplate};
+use serde_json::json;
 
-const MODEL_CARD: &str = include_str!("../../../docs/model-card.md");
+use crate::tools::ToolOutcome;
 
 /// Static resource entries returned by `resources/list` (kept compact for IDE
 /// `@`-mention pickers).
 #[must_use]
-pub(crate) fn list_resources() -> Value {
-    json!({
-        "resources": [
-            {
-                "uri": "runvil://docs/index",
-                "name": "Runvil Help Index",
-                "description": "Live index of Runvil Engine, CLI, Pack, and tool documentation scopes.",
-                "mimeType": "text/markdown"
-            },
-            {
-                "uri": "runvil://docs/model-card",
-                "name": "Runvil Authoring & Debug Card",
-                "description": "Compact Runvil prompt authoring, static check, and journal replay quick-start card.",
-                "mimeType": "text/markdown"
-            },
-            {
-                "uri": "runvil://models/roles",
-                "name": "Runvil Model Role Bindings",
-                "description": "Active default/strong/fast/small/creative role bindings.",
-                "mimeType": "application/json"
-            }
-        ]
-    })
+pub(crate) fn list_resources() -> Vec<Resource> {
+    vec![
+        Resource::new("runvil://docs/index", "Runvil Help Index")
+            .with_description("Commands, tool names, workflow keywords, Engine and Pack topics.")
+            .with_mime_type("text/markdown"),
+        Resource::new("runvil://docs/model-card", "Runvil Authoring & Debug Card")
+            .with_description("Write, check, run and debug a first prompt.")
+            .with_mime_type("text/markdown"),
+        Resource::new("runvil://models/roles", "Runvil Model Role Bindings")
+            .with_description("Active role bindings in this daemon.")
+            .with_mime_type("application/json"),
+    ]
 }
 
 /// Parameterized URI templates returned by `resources/templates/list`.
 #[must_use]
-pub(crate) fn list_resource_templates() -> Value {
-    json!({
-        "resourceTemplates": [
-            {
-                "uriTemplate": "runvil://docs/{topic}",
-                "name": "Runvil Documentation Scope",
-                "description": "Live Markdown manual for any Runvil help scope (all, cli, engine, engine/models, web, urls, lexical, std/read).",
-                "mimeType": "text/markdown"
-            }
-        ]
-    })
+pub(crate) fn list_resource_templates() -> Vec<ResourceTemplate> {
+    vec![
+        ResourceTemplate::new("runvil://docs/{topic}", "Runvil help topic")
+            .with_description(
+                "Try replay, jobs, mcp-server, workspaces, engine/models or std/read.",
+            )
+            .with_mime_type("text/markdown"),
+    ]
 }
 
 /// Reads one `runvil://` resource URI. Returns `(mime_type, text)` or a
@@ -57,25 +44,24 @@ pub(crate) async fn read_resource(
     no_keyring: bool,
     runtime: &SharedRuntime,
 ) -> Result<(&'static str, String), String> {
-    if uri == "runvil://docs/model-card" {
-        return Ok(("text/markdown", String::from(MODEL_CARD)));
-    }
-    if uri == "runvil://docs/index" {
-        let md = render_doc_blocking(runtime, Vec::new()).await?;
-        return Ok(("text/markdown", md));
-    }
     if let Some(topic) = uri.strip_prefix("runvil://docs/") {
         let trimmed = topic.trim().trim_matches('/');
-        if trimmed.is_empty() {
-            let md = render_doc_blocking(runtime, Vec::new()).await?;
-            return Ok(("text/markdown", md));
-        }
-        let md = render_doc_blocking(runtime, vec![trimmed.to_owned()]).await?;
+        let topics = if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            vec![trimmed.to_owned()]
+        };
+        let md = help(runtime, topics).await.map_err(|e| {
+            e.payload["error_text"]
+                .as_str()
+                .unwrap_or("Unknown help topic")
+                .to_owned()
+        })?;
         return Ok(("text/markdown", md));
     }
     if uri == "runvil://models/roles" {
         let payload = json!({"storage":if no_keyring {"disabled (--no-keyring)"}else{"startup snapshot"},"roles":runtime.role_defaults()});
-        let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| String::from("{}"));
+        let text = Redactor::from_env(None).redact_json(&payload).to_string();
         return Ok(("application/json", text));
     }
     Err(format!(
@@ -83,16 +69,22 @@ pub(crate) async fn read_resource(
     ))
 }
 
-async fn render_doc_blocking(
+pub(crate) async fn help(
     runtime: &SharedRuntime,
     topics: Vec<String>,
-) -> Result<String, String> {
+) -> Result<String, ToolOutcome> {
     let runtime = runtime.clone();
     tokio::task::spawn_blocking(move || runtime.render_help(&PluginOptions::default(), &topics))
         .await
-        .map_err(|err| format!("doc worker failed: {err}"))?
+        .map_err(|_| {
+            ToolOutcome::err(
+                "mcp.internal",
+                "Help worker failed.",
+                "Check daemon health.",
+            )
+        })?
         .map_err(|failure| {
-            let diag = agent_host::Diagnostic::from_host_failure(&failure);
-            diag.render_text(failure.redactor())
+            ToolOutcome::diagnostic(&Diagnostic::from_host_failure(&failure), failure.redactor())
         })
+        .map(|text| Redactor::from_env(None).redact_str(&text).into_owned())
 }

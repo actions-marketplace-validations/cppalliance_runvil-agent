@@ -1,8 +1,14 @@
 # Workspaces
 
-For one file, pass its path as `prompt` to `runvil_run`. For Markdown in memory, pass `source`. To reuse a directory of prompts, open a workspace.
+Use a workspace to run a named prompt from a directory. For one standalone file, pass its path as `prompt` to `runvil_run`. For Markdown in memory, pass `source` instead.
 
-**Create the files.** Use your editor or file tools to make a directory named `greetings`. Save these two files there. No configuration file is required. `runvil_open` reads existing files and never creates or overwrites them.
+- `workspace` is a directory to read for **one call**.
+- `workspace_id` is a **snapshot** returned by `runvil_open`. Reuse it across calls and connections to the same daemon. Choose one of these fields.
+- `workdir` separately gives tools access to project files on disk. Omit it to keep tool files in memory.
+
+## Create a collection
+
+Save these two files in a directory named `greetings`. `runvil_open` reads existing files. The configuration file is optional.
 
 `main.md`
 
@@ -37,22 +43,29 @@ return "hello"
 ```
 ````
 
-**From the command line**, run `runvil --workspace ./greetings main.md --offline` from the parent directory. Expect `hello`. The workspace lasts for this invocation.
+## Run once
 
-**From an MCP client**, keep one session for the following calls. Replace the example directory with the absolute path to the directory you created. Read `structuredContent` when present, otherwise read the JSON in the text result. An example open result is `{"workspace":"ws_1","prompts":["hello.md","main.md"]}`. In every later call, replace `ws_1` with the exact `workspace` value you received.
+Expect **hello**. From the parent directory use `runvil --workspace ./greetings main.md --offline` locally or `runvil daemon run main.md --workspace ./greetings --offline` through the daemon. Over MCP use `runvil_run({"workspace":"/prompts/greetings","prompt":"main.md","offline":true})`. Substitute the absolute directory visible to the daemon.
 
-| Step | MCP tool and arguments | What to do with the result |
-|---|---|---|
-| Open | `runvil_open` `{"directory":"/prompts/greetings"}` | Save `workspace`. Expect `prompts` to include `hello.md` and `main.md`. |
-| Query | `runvil_get_workspace` `{"workspace":"ws_1"}` | Look at `prompts`, `models`, `plugins`, `packs`, `mcp.servers` and `files`. Here `config` is null. |
-| Check | `runvil_check` `{"workspace":"ws_1","prompt":"main.md"}` | Expect `ok: true` and `included_prompts: 1`. Fix any errors before executing. |
-| Run | `runvil_run` `{"workspace":"ws_1","prompt":"main.md","offline":true}` | Expect `output` to be `hello`. This example needs no model. |
-| Wait if running | `runvil_inspect` `{"job_id":"job-from-run","wait_seconds":25}` | Use the actual `job_id`. Poll until the job finishes. Do not submit another run. |
-| Close | `runvil_close` `{"workspace":"ws_1"}` | Discard the handle. Use `runvil_cancel` with a job ID if you also mean to stop a job. |
+## Reuse one snapshot
 
-Keep `workspace` on both check and run. Without it, `prompt` is a filesystem path. With it, choose an exact name from `prompts`. Supply `workdir` separately for tool access to a project. A recorded `run_id` identifies a journal run. Neither a `run_id` nor a `job_id` selects a workspace.
+1. `runvil_open({"directory":"/prompts/greetings"})` returns `workspace_id` and `prompts`. Expect `hello.md` and `main.md`. Replace WORKSPACE_ID below with the exact private handle.
+2. `runvil_get_workspace({"workspace_id":"WORKSPACE_ID"})` shows prompt names, settings and grants. `config` is null here.
+3. Optional: `runvil_check({"workspace_id":"WORKSPACE_ID","prompt":"main.md"})` validates one linked prompt and the entry without execution.
+4. `runvil_run({"workspace_id":"WORKSPACE_ID","prompt":"main.md","offline":true})` returns **hello**. If still running, use `runvil_get_job({"job_id":"JOB_ID","wait_seconds":25})` with the returned job handle.
+5. `runvil_close({"workspace_id":"WORKSPACE_ID"})` releases the snapshot. Admitted jobs keep their copy. To stop one, request `cancel`.
 
-If a name is missing, query the workspace again. After editing files or `runvil.toml`, reopen the directory and use the new ID. Close the old workspace once the new one opens successfully. If the session ends or the ID is unknown, open again in a live session. Check any existing job before retrying work. A new session cannot reuse an old workspace ID.
+Equivalent shell calls:
+
+```sh
+runvil daemon open ./greetings
+runvil daemon get-workspace WORKSPACE_ID
+runvil daemon check main.md --workspace-id WORKSPACE_ID
+runvil daemon run main.md --workspace-id WORKSPACE_ID --offline
+runvil daemon close WORKSPACE_ID
+```
+
+After edits open again, use the new ID and close the old one. After an hour idle, explicit close or daemon restart, open a fresh snapshot. If an earlier submission lost its reply, look up the job first (topic `jobs`). A `run_id` selects a recording in a journal, a `job_id` selects daemon work, and a `workspace_id` selects prompts.
 
 ## Optional configuration
 
@@ -81,4 +94,4 @@ write = ["reports"]
 
 The query returns the directory, the config filename or null, sorted prompt filenames, role defaults before request overrides, selected Plugin and Pack names, permitted server names, and file rules or null for inherited access. A listed prompt is indexed. Check it to validate all linked prompts.
 
-Use exact filenames with the `.md` extension in the directory itself. A prompt can execute only the siblings it declares in `prompts:`. A workspace snapshots UTF-8 files and accepts up to 1024 files including the configuration, 16 MiB total. The session holds up to 16 workspaces and expires after one hour of inactivity.
+Use exact filenames with the `.md` extension in the directory itself. A prompt can execute only the siblings it declares in `prompts:`. A snapshot accepts up to 1024 UTF-8 files including the configuration, 16 MiB total. The daemon keeps up to 16 open snapshots.

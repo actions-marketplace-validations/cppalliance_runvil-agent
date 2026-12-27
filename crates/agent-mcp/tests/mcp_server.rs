@@ -18,6 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use agent_mcp::{ServeOptions, ServerHandle, start_server};
+use rmcp::model::TASKS_EXTENSION_ID;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -122,33 +123,107 @@ fn loopback_client() -> reqwest::Client {
         .expect("client")
 }
 
+const LEGACY: &str = "2025-11-25";
+const MODERN: &str = "2026-07-28";
+const ACCEPT_BOTH: &str = "application/json, text/event-stream";
+
+fn sse_frames(text: &str) -> Vec<Value> {
+    text.lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(str::trim)
+        .filter(|data| !data.is_empty())
+        .map(|data| serde_json::from_str(data).expect("SSE JSON-RPC frame"))
+        .collect()
+}
+
+async fn rpc_reply(resp: reqwest::Response, id: &Value) -> Value {
+    let status = resp.status();
+    let sse = resp
+        .headers()
+        .get("content-type")
+        .is_some_and(|mime| mime.as_bytes().starts_with(b"text/event-stream"));
+    let text = resp.text().await.expect("RPC body");
+    if id.is_null() {
+        assert_eq!(status, reqwest::StatusCode::ACCEPTED, "{text}");
+        assert!(text.is_empty());
+        return Value::Null;
+    }
+    assert_eq!(status, reqwest::StatusCode::OK, "{text}");
+    let reply = if sse {
+        // These requests have no progress token. Ignore SSE keepalives and
+        // empty priming events, but reject extra JSON-RPC frames.
+        let mut frames = sse_frames(&text);
+        assert_eq!(frames.len(), 1, "{text}");
+        frames.pop().expect("single SSE reply")
+    } else {
+        serde_json::from_str(&text).expect("JSON-RPC response")
+    };
+    assert_eq!(&reply["id"], id, "{reply}");
+    reply
+}
+
 async fn post_rpc(
     client: &reqwest::Client,
     url: &str,
     sid: Option<&str>,
     body: &Value,
-) -> (reqwest::StatusCode, Option<String>, String) {
-    let mut req = client
-        .post(url)
-        .header("content-type", "application/json")
-        .header("accept", "application/json, text/event-stream")
-        .json(body);
+) -> (Option<String>, Value) {
+    let mut req = client.post(url).header("accept", ACCEPT_BOTH).json(body);
     if let Some(s) = sid {
-        req = req.header("mcp-session-id", s);
+        req = req
+            .header("mcp-session-id", s)
+            .header("mcp-protocol-version", LEGACY);
     }
     let resp = req.send().await.expect("send rpc");
-    let status = resp.status();
     let new_sid = resp
         .headers()
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let text = resp.text().await.expect("body");
-    (status, new_sid, text)
+    (new_sid, rpc_reply(resp, &body["id"]).await)
+}
+
+async fn modern_rpc(
+    client: &reqwest::Client,
+    handle: &ServerHandle,
+    id: impl Into<Value>,
+    method: &str,
+    mut params: Value,
+    tasks: bool,
+) -> Value {
+    let id = id.into();
+    let mut caps = json!({});
+    if tasks {
+        caps["extensions"] = json!({(TASKS_EXTENSION_ID): {}});
+    }
+    params["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": MODERN,
+        "io.modelcontextprotocol/clientInfo": {"name":"test-harness","version":"1.0"},
+        "io.modelcontextprotocol/clientCapabilities": caps
+    });
+    let mut req = client
+        .post(handle.mcp_url())
+        .header("accept", ACCEPT_BOTH)
+        .header("mcp-protocol-version", MODERN)
+        .header("mcp-method", method);
+    for key in ["name", "uri", "taskId"] {
+        if let Some(name) = params[key].as_str() {
+            req = req.header("mcp-name", name);
+        }
+    }
+    let resp = req
+        .json(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+        .send()
+        .await
+        .expect("modern RPC");
+    assert!(!resp.headers().contains_key("mcp-session-id"));
+    let mut reply = rpc_reply(resp, &id).await;
+    assert!(reply["result"].is_object(), "{reply}");
+    reply["result"].take()
 }
 
 async fn init_session(client: &reqwest::Client, handle: &ServerHandle) -> (String, Value) {
-    let (st, sid, raw) = post_rpc(
+    let (sid, init) = post_rpc(
         client,
         &handle.mcp_url(),
         None,
@@ -157,15 +232,24 @@ async fn init_session(client: &reqwest::Client, handle: &ServerHandle) -> (Strin
             "id": 1,
             "method": "initialize",
             "params": {
-                "protocolVersion": "2025-11-25",
+                "protocolVersion": LEGACY,
+                "capabilities": {},
                 "clientInfo": { "name": "test-harness", "version": "1.0" }
             }
         }),
     )
     .await;
-    assert_eq!(st.as_u16(), 200);
-    let val: Value = serde_json::from_str(&raw).expect("init json");
-    (sid.expect("mcp-session-id"), val)
+    assert_eq!(init["result"]["protocolVersion"], LEGACY, "{init}");
+    assert!(init["result"]["capabilities"].get("tasks").is_none());
+    let sid = sid.expect("mcp-session-id");
+    post_rpc(
+        client,
+        &handle.mcp_url(),
+        Some(&sid),
+        &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    )
+    .await;
+    (sid, init)
 }
 
 async fn call_tool(
@@ -176,7 +260,7 @@ async fn call_tool(
     name: &str,
     arguments: Value,
 ) -> Value {
-    let (st, _, raw) = post_rpc(
+    let (_, reply) = post_rpc(
         client,
         &handle.mcp_url(),
         Some(sid),
@@ -188,8 +272,82 @@ async fn call_tool(
         }),
     )
     .await;
-    assert_eq!(st.as_u16(), 200);
-    serde_json::from_str(&raw).expect("tool json")
+    assert!(reply["result"].is_object(), "{name}: {reply}");
+    reply
+}
+
+#[tokio::test]
+async fn legacy_clients_get_actionable_text_and_only_supported_result_fields() {
+    let handle = start_server(ServeOptions {
+        port: 0,
+        no_keyring: true,
+        publish_daemon_file: false,
+        ..ServeOptions::default()
+    })
+    .await
+    .unwrap();
+    let client = loopback_client();
+    for version in ["2024-11-05", "2025-03-26", "2025-06-18", LEGACY] {
+        let (sid, init) = post_rpc(
+            &client,
+            &handle.mcp_url(),
+            None,
+            &json!({
+                "jsonrpc":"2.0", "id":1, "method":"initialize",
+                "params":{"protocolVersion":version,"capabilities":{},
+                    "clientInfo":{"name":"test-harness","version":"1.0"}}
+            }),
+        )
+        .await;
+        assert_eq!(init["result"]["protocolVersion"], version);
+        assert!(init["result"]["capabilities"].get("extensions").is_none());
+        let sid = sid.unwrap();
+        let post = |body: Value| {
+            client
+                .post(handle.mcp_url())
+                .header("accept", ACCEPT_BOTH)
+                .header("mcp-protocol-version", version)
+                .header("mcp-session-id", &sid)
+                .json(&body)
+        };
+        let initialized = post(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .send()
+            .await
+            .unwrap();
+        rpc_reply(initialized, &Value::Null).await;
+        let invalid = post(json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"runvil_run","arguments":{"prompt":"unused.md","offline":"false"}}}))
+        .send()
+        .await
+        .unwrap();
+        let reply = rpc_reply(invalid, &json!(2)).await;
+        let result = &reply["result"];
+        assert_eq!(result["isError"], true);
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("offline")
+        );
+        assert!(result.get("resultType").is_none());
+        if version < "2025-06-18" {
+            assert!(result.get("structuredContent").is_none());
+        } else {
+            assert_eq!(
+                result["structuredContent"]["diagnostic"]["code"],
+                "cli.usage"
+            );
+        }
+        for method in ["tasks/list", "tasks/result"] {
+            let retired = post(json!({"jsonrpc":"2.0","id":method,"method":method,"params":{}}))
+                .send()
+                .await
+                .unwrap();
+            let reply = rpc_reply(retired, &json!(method)).await;
+            assert_eq!(reply["error"]["code"], -32601, "{reply}");
+        }
+    }
+    handle.shutdown().await;
 }
 
 #[tokio::test]
@@ -225,18 +383,34 @@ async fn protocol_negotiation_and_http_harness_quirks() {
         .expect("retired search route");
     assert_eq!(retired.status(), reqwest::StatusCode::NOT_FOUND);
 
+    let (sid, init) = init_session(&client, &handle).await;
+    let instructions = init["result"]["instructions"]
+        .as_str()
+        .expect("instructions");
+    assert!(instructions.len() < 1_500);
+    assert!(instructions.contains("runvil_get_job"));
     for path in ["/mcp", "/mcp/"] {
-        let resp = client
-            .get(format!("{}{path}", handle.base_url()))
+        let url = format!("{}{path}", handle.base_url());
+        let modern = client
+            .get(&url)
+            .header("accept", "text/event-stream")
+            .header("mcp-protocol-version", MODERN)
             .send()
             .await
-            .expect("get mcp");
-        assert_eq!(resp.status().as_u16(), 405);
-        assert_eq!(
-            resp.headers().get("allow").and_then(|v| v.to_str().ok()),
-            Some("POST, DELETE")
-        );
-        assert!(resp.text().await.expect("body").is_empty());
+            .expect("stateless GET");
+        assert_eq!(modern.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(modern.headers()["allow"], "POST");
+        let legacy = client
+            .get(&url)
+            .header("accept", "text/event-stream")
+            .header("mcp-protocol-version", LEGACY);
+        let missing = legacy.try_clone().unwrap().send().await.unwrap();
+        assert_eq!(missing.status(), reqwest::StatusCode::BAD_REQUEST);
+        let stream = legacy.header("mcp-session-id", &sid).send().await.unwrap();
+        assert_eq!(stream.status(), reqwest::StatusCode::OK);
+        assert_eq!(stream.headers()["content-type"], "text/event-stream");
+        // The standalone stream remains open until the client disconnects.
+        drop(stream);
     }
 
     let evil = client
@@ -249,40 +423,31 @@ async fn protocol_negotiation_and_http_harness_quirks() {
         .expect("evil");
     assert_eq!(evil.status().as_u16(), 403);
 
-    let (_, _, raw) = post_rpc(
+    let disc = modern_rpc(
         &client,
-        &handle.mcp_url(),
-        None,
-        &json!({"jsonrpc": "2.0", "id": "disc-9", "method": "server/discover"}),
+        &handle,
+        "disc-9",
+        "server/discover",
+        json!({}),
+        true,
     )
     .await;
-    let disc: Value = serde_json::from_str(&raw).expect("disc");
-    assert_eq!(disc["id"], "disc-9");
-    assert_eq!(disc["error"]["code"], -32601);
-
-    let (st, sid, raw) = post_rpc(
-        &client,
-        &format!("{}/mcp/", handle.base_url()),
-        None,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "initialize",
-            "params": { "protocolVersion": "2026-07-28" }
-        }),
-    )
-    .await;
-    assert_eq!(st.as_u16(), 200);
-    let sid = sid.expect("sid");
-    let init: Value = serde_json::from_str(&raw).expect("init");
-    assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
-    assert!(init["result"]["instructions"].as_str().expect("i").len() < 1_500);
+    assert_eq!(disc["resultType"], "complete");
+    assert!(
+        disc["supportedVersions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(MODERN))
+    );
+    assert!(disc["capabilities"]["extensions"][TASKS_EXTENSION_ID].is_object());
+    assert!(disc["capabilities"].get("tasks").is_none());
 
     let sse_only = client
-        .post(handle.mcp_url())
+        .post(format!("{}/mcp/", handle.base_url()))
         .header("content-type", "application/json")
         .header("accept", "text/event-stream")
         .header("mcp-session-id", &sid)
+        .header("mcp-protocol-version", LEGACY)
         .json(&json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}))
         .send()
         .await
@@ -295,11 +460,12 @@ async fn protocol_negotiation_and_http_harness_quirks() {
             .and_then(|v| v.to_str().ok()),
         Some("text/event-stream")
     );
-    assert!(sse_only.text().await.expect("t").contains("\"id\":3"));
+    assert!(rpc_reply(sse_only, &json!(3)).await["result"].is_object());
 
     let bad = client
         .post(handle.mcp_url())
-        .header("content-type", "application/json")
+        .header("accept", ACCEPT_BOTH)
+        .header("mcp-session-id", &sid)
         .header("mcp-protocol-version", "1999-01-01")
         .json(&json!({"jsonrpc": "2.0", "id": 4, "method": "ping"}))
         .send()
@@ -307,15 +473,20 @@ async fn protocol_negotiation_and_http_harness_quirks() {
         .expect("bad");
     assert_eq!(bad.status().as_u16(), 400);
 
-    let (st, _, body) = post_rpc(
-        &client,
-        &handle.mcp_url(),
-        Some(&sid),
-        &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-    )
-    .await;
-    assert_eq!(st.as_u16(), 202);
-    assert!(body.is_empty());
+    let oversized = client
+        .post(handle.mcp_url())
+        .header("accept", ACCEPT_BOTH)
+        .header("mcp-session-id", &sid)
+        .header("mcp-protocol-version", LEGACY)
+        .json(
+            &json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{
+                "name":"runvil_check","arguments":{"source":"x".repeat(4 * 1024 * 1024)}
+            }}),
+        )
+        .send()
+        .await
+        .expect("oversized request");
+    assert_eq!(oversized.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
 
     handle.shutdown().await;
 }
@@ -331,49 +502,65 @@ async fn tool_schemas_are_sorted_flat_annotated_and_resources_render() {
     .await
     .expect("start");
     let client = loopback_client();
+    // A modern caller can start here, without discovery or initialization.
+    let modern = modern_rpc(&client, &handle, 1, "tools/list", json!({}), false).await;
+    assert_eq!(modern["resultType"], "complete");
     let (sid, _) = init_session(&client, &handle).await;
 
-    let (_, _, raw) = post_rpc(
+    let (_, tools_val) = post_rpc(
         &client,
         &handle.mcp_url(),
         Some(&sid),
         &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
     )
     .await;
-    let tools_val: Value = serde_json::from_str(&raw).expect("tools");
     let tools = tools_val["result"]["tools"].as_array().expect("arr");
-    assert_eq!(tools.len(), 12);
-    let names: Vec<&str> = tools
-        .iter()
-        .map(|t| t["name"].as_str().expect("n"))
-        .collect();
-    let mut sorted = names.clone();
-    sorted.sort_unstable();
-    assert_eq!(names, sorted);
-    for t in tools {
+    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), agent_host::operations().len());
+    let current = modern["tools"].as_array().expect("modern tools");
+    assert_eq!(current.len(), tools.len());
+    for ((t, newer), op) in tools.iter().zip(current).zip(agent_host::operations()) {
+        assert_eq!(t["name"], op.tool_name());
+        assert_eq!(t["inputSchema"], op.input_schema(), "{}", op.name);
+        assert_eq!(t["outputSchema"]["type"], "object", "{}", op.name);
+        for field in [
+            "name",
+            "description",
+            "inputSchema",
+            "outputSchema",
+            "annotations",
+        ] {
+            assert_eq!(t[field], newer[field], "{}: {field}", op.name);
+        }
         let s = serde_json::to_string(&t["inputSchema"]).expect("schema");
         assert!(s.len() < 5_000, "{} schema >= 5KB", t["name"]);
         for bad in ["$defs", "$ref", "anyOf", "oneOf", "$schema"] {
             assert!(!s.contains(bad), "{} contains {bad}", t["name"]);
         }
         let ann = &t["annotations"];
-        assert!(ann["readOnlyHint"].is_boolean());
-        assert!(ann["destructiveHint"].is_boolean());
-        assert!(ann["idempotentHint"].is_boolean());
-        assert!(ann["openWorldHint"].is_boolean());
+        assert_eq!(ann["readOnlyHint"], op.read_only);
+        assert_eq!(ann["destructiveHint"], op.destructive);
+        assert_eq!(ann["idempotentHint"], op.idempotent);
+        assert_eq!(ann["openWorldHint"], op.open_world);
     }
 
-    let (_, _, raw) = post_rpc(
+    let (_, list) = post_rpc(
         &client,
         &handle.mcp_url(),
         Some(&sid),
         &json!({"jsonrpc": "2.0", "id": 3, "method": "resources/list"}),
     )
     .await;
-    let list: Value = serde_json::from_str(&raw).expect("res");
-    assert_eq!(list["result"]["resources"].as_array().expect("a").len(), 3);
+    let resources = list["result"]["resources"].as_array().expect("resources");
+    for uri in [
+        "runvil://docs/index",
+        "runvil://docs/model-card",
+        "runvil://models/roles",
+    ] {
+        assert!(resources.iter().any(|entry| entry["uri"] == uri), "{uri}");
+    }
 
-    let (_, _, raw) = post_rpc(
+    let (_, doc) = post_rpc(
         &client,
         &handle.mcp_url(),
         Some(&sid),
@@ -385,14 +572,152 @@ async fn tool_schemas_are_sorted_flat_annotated_and_resources_render() {
         }),
     )
     .await;
-    let doc: Value = serde_json::from_str(&raw).expect("doc");
     assert!(
         doc["result"]["contents"][0]["text"]
             .as_str()
             .expect("t")
             .contains("# `runvil/cli`")
     );
+    let tool = modern_rpc(
+        &client,
+        &handle,
+        5,
+        "tools/call",
+        json!({"name":"runvil_doc","arguments":{"topics":["runvil/cli"]}}),
+        false,
+    )
+    .await;
+    assert_eq!(
+        tool["structuredContent"]["markdown"],
+        doc["result"]["contents"][0]["text"]
+    );
+    assert_eq!(
+        tool["content"][0]["text"],
+        tool["structuredContent"]["markdown"]
+    );
 
+    handle.shutdown().await;
+}
+
+const SLOW: &str = "---\nname: slow\ndescription: Slow\nrunvil: 0\n---\n\n\
+    ## Wait\n\n```lua\n\
+    local h = tasks.spawn('../Park')\n\
+    tasks.join({ h }, { timeout = 0.35 })\n\
+    tasks.cancel(h)\n\
+    return 'DONE_SLOW'\n\
+    ```\n\n\
+    ## Park\n\n```lua\n\
+    tasks.receive()\n\
+    ```\n";
+const PARKED: &str = "---\nname: cancel_me\ndescription: Cancel\nrunvil: 0\n---\n\n\
+    ## Wait\n\n```lua\n\
+    tasks.receive()\n\
+    return 'NEVER'\n\
+    ```\n";
+
+#[tokio::test]
+async fn modern_tasks_are_request_scoped_and_embed_the_same_private_job_result() {
+    let handle = start_server(ServeOptions {
+        port: 0,
+        no_keyring: true,
+        publish_daemon_file: false,
+        ..ServeOptions::default()
+    })
+    .await
+    .unwrap();
+    let client = loopback_client();
+    let key = "b49542e0-9b30-460f-9fde-2cdfe114c9cd";
+    let request = json!({"name":"runvil_run", "arguments":{
+        "source":SLOW,"offline":true,"wait_seconds":0,"retry_key":key
+    }});
+    let seed = modern_rpc(&client, &handle, 1, "tools/call", request.clone(), true).await;
+    assert_eq!(seed["resultType"], "task", "{seed}");
+    assert_eq!(seed["status"], "working");
+    let task_id = seed["taskId"].as_str().unwrap();
+    assert!(!task_id.is_empty());
+    assert!(seed["ttlMs"].as_u64().unwrap() >= 86_400_000);
+    assert!(seed["pollIntervalMs"].as_u64().unwrap() > 0);
+    assert!(!seed.to_string().contains(key));
+
+    // Same client, same submission, but no extension on this request.
+    let ordinary = modern_rpc(&client, &handle, 2, "tools/call", request, false).await;
+    assert_eq!(ordinary["resultType"], "complete", "{ordinary}");
+    let job_id = ordinary["structuredContent"]["job_id"].as_str().unwrap();
+    assert_ne!(job_id, task_id);
+    assert!(!ordinary.to_string().contains(task_id));
+    let recovered = modern_rpc(
+        &client,
+        &handle,
+        3,
+        "tools/call",
+        json!({"name":"runvil_get_job","arguments":{"retry_key":key,"wait_seconds":5}}),
+        false,
+    )
+    .await;
+    assert_eq!(recovered["structuredContent"]["job_id"], job_id);
+    assert_eq!(recovered["structuredContent"]["output"], "DONE_SLOW");
+    let detail = modern_rpc(
+        &client,
+        &handle,
+        4,
+        "tasks/get",
+        json!({"taskId":task_id}),
+        true,
+    )
+    .await;
+    assert_eq!(detail["resultType"], "complete");
+    assert_eq!(detail["taskId"], task_id);
+    assert_eq!(detail["status"], "completed", "{detail}");
+    let result = &detail["result"];
+    assert_eq!(result["structuredContent"], recovered["structuredContent"]);
+    assert_eq!(result["content"], recovered["content"]);
+    assert!(!result.to_string().contains(task_id));
+    assert!(!result.to_string().contains(key));
+
+    let parked = modern_rpc(
+        &client,
+        &handle,
+        5,
+        "tools/call",
+        json!({"name":"runvil_run","arguments":{
+            "source":PARKED,"offline":true,"wait_seconds":0,"timeout_seconds":30
+        }}),
+        true,
+    )
+    .await;
+    assert_eq!(parked["resultType"], "task", "{parked}");
+    let task = json!({"taskId":parked["taskId"]});
+    let update = modern_rpc(
+        &client,
+        &handle,
+        "update",
+        "tasks/update",
+        json!({"taskId":parked["taskId"],"inputResponses":{}}),
+        true,
+    )
+    .await;
+    assert_eq!(update["resultType"], "complete");
+    let ack = modern_rpc(&client, &handle, 6, "tasks/cancel", task.clone(), true).await;
+    assert_eq!(ack["resultType"], "complete");
+    assert!(ack.get("status").is_none());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut id = 6;
+        loop {
+            id += 1;
+            let state = modern_rpc(&client, &handle, id, "tasks/get", task.clone(), true).await;
+            assert_eq!(state["taskId"], parked["taskId"]);
+            if state["status"] == "cancelled" {
+                break;
+            }
+            assert_eq!(state["status"], "working", "{state}");
+            tokio::time::sleep(Duration::from_millis(
+                state["pollIntervalMs"].as_u64().unwrap(),
+            ))
+            .await;
+        }
+    })
+    .await
+    .expect("task cancellation confirmed");
     handle.shutdown().await;
 }
 
@@ -400,30 +725,9 @@ async fn tool_schemas_are_sorted_flat_annotated_and_resources_render() {
 async fn background_job_survives_disconnect_emits_no_journal_note_and_cancels() {
     let temp = TempDir::new().expect("tempdir");
     let slow = temp.path().join("slow.md");
-    std::fs::write(
-        &slow,
-        "---\nname: slow\ndescription: Slow\nrunvil: 0\n---\n\n\
-         ## Wait\n\n```lua\n\
-         local h = tasks.spawn('../Park')\n\
-         tasks.join({ h }, { timeout = 0.35 })\n\
-         tasks.cancel(h)\n\
-         return 'DONE_SLOW'\n\
-         ```\n\n\
-         ## Park\n\n```lua\n\
-         tasks.receive()\n\
-         ```\n",
-    )
-    .expect("w");
+    std::fs::write(&slow, SLOW).expect("slow prompt");
     let cancel_me = temp.path().join("cancel.md");
-    std::fs::write(
-        &cancel_me,
-        "---\nname: cancel_me\ndescription: Cancel\nrunvil: 0\n---\n\n\
-         ## Wait\n\n```lua\n\
-         tasks.receive()\n\
-         return 'NEVER'\n\
-         ```\n",
-    )
-    .expect("w");
+    std::fs::write(&cancel_me, PARKED).expect("parked prompt");
 
     let handle = start_server(ServeOptions {
         port: 0,
@@ -446,30 +750,44 @@ async fn background_job_survives_disconnect_emits_no_journal_note_and_cancels() 
     )
     .await;
     let sc = &run["result"]["structuredContent"];
-    assert_eq!(sc["status"], "running");
+    assert!(matches!(sc["status"].as_str(), Some("queued" | "running")));
     let job_id = sc["job_id"].as_str().expect("job_id").to_owned();
-    assert!(
-        sc["note"]
-            .as_str()
-            .expect("note")
-            .contains("Started without a journal")
-    );
+    assert!(sc["next_step"].as_str().unwrap().contains("runvil_get_job"));
+    assert!(sc["note"].as_str().expect("note").contains("journal"));
 
     let del = client
         .delete(handle.mcp_url())
         .header("mcp-session-id", &sid)
+        .header("mcp-protocol-version", LEGACY)
         .send()
         .await
         .expect("del");
-    assert_eq!(del.status().as_u16(), 204);
+    assert_eq!(del.status(), reqwest::StatusCode::ACCEPTED);
+    let stale = client
+        .get(handle.mcp_url())
+        .header("accept", "text/event-stream")
+        .header("mcp-session-id", &sid)
+        .header("mcp-protocol-version", LEGACY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), reqwest::StatusCode::NOT_FOUND);
 
     let (sid2, _) = init_session(&client, &handle).await;
+    for (id, name) in [(8, "runvil_get_job"), (9, "runvil_inspect")] {
+        let denied = call_tool(&client, &handle, &sid2, id, name, json!({})).await;
+        assert_eq!(denied["result"]["isError"], true, "{denied}");
+        let error = &denied["result"]["structuredContent"];
+        assert_eq!(error["diagnostic"]["code"], "cli.usage");
+        assert!(error.get("jobs").is_none());
+        assert!(!denied.to_string().contains(&job_id));
+    }
     let done = call_tool(
         &client,
         &handle,
         &sid2,
         10,
-        "runvil_inspect",
+        "runvil_get_job",
         json!({ "job_id": job_id, "wait_seconds": 5 }),
     )
     .await;
@@ -478,6 +796,8 @@ async fn background_job_survives_disconnect_emits_no_journal_note_and_cancels() 
         "{done}"
     );
     assert_eq!(done["result"]["structuredContent"]["output"], "DONE_SLOW");
+    assert_eq!(done["result"]["structuredContent"]["job_id"], job_id);
+    assert!(done["result"]["structuredContent"]["run_id"].is_null());
 
     let long = call_tool(
         &client,
@@ -493,7 +813,7 @@ async fn background_job_survives_disconnect_emits_no_journal_note_and_cancels() 
         .expect("cid")
         .to_owned();
     let t0 = Instant::now();
-    let _ = call_tool(
+    let requested = call_tool(
         &client,
         &handle,
         &sid2,
@@ -502,17 +822,25 @@ async fn background_job_survives_disconnect_emits_no_journal_note_and_cancels() 
         json!({ "job_id": cid }),
     )
     .await;
+    assert_eq!(
+        requested["result"]["structuredContent"]["cancel_requested"],
+        true
+    );
     let canceled = call_tool(
         &client,
         &handle,
         &sid2,
         13,
-        "runvil_inspect",
+        "runvil_get_job",
         json!({ "job_id": cid, "wait_seconds": 5 }),
     )
     .await;
     assert!(t0.elapsed() < Duration::from_secs(3));
     assert_eq!(canceled["result"]["isError"], true);
+    let outcome = &canceled["result"]["structuredContent"];
+    assert_eq!(outcome["job_id"], cid);
+    assert_eq!(outcome["status"], "canceled");
+    assert_eq!(outcome["diagnostic"]["code"], "run.canceled");
     assert!(
         canceled["result"]["content"][0]["text"]
             .as_str()
@@ -583,7 +911,12 @@ fn run_isolated_jobs(test: &str, check_models: impl FnOnce(&[String])) {
             return;
         };
         log.lock().expect("log").push(request);
-        let sse = "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"LLM_OK\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let sse = concat!(
+            "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"LLM_OK\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"1\",\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n",
+            "data: [DONE]\n\n",
+        );
         let _ = stream.write_all(&http_ok("text/event-stream", sse));
     });
     let origin = format!("http://{}", llm_mock.addr);
@@ -616,7 +949,7 @@ fn run_isolated_jobs(test: &str, check_models: impl FnOnce(&[String])) {
 }
 
 async fn assert_control_plane(client: &reqwest::Client, handle: &ServerHandle, sid: &str) {
-    let (status, _, raw) = tokio::time::timeout(
+    let (_, reply) = tokio::time::timeout(
         Duration::from_secs(5),
         post_rpc(
             client,
@@ -627,8 +960,7 @@ async fn assert_control_plane(client: &reqwest::Client, handle: &ServerHandle, s
     )
     .await
     .expect("control plane blocked");
-    assert_eq!(status, reqwest::StatusCode::OK);
-    assert!(serde_json::from_str::<Value>(&raw).expect("list")["result"]["tools"].is_array());
+    assert!(reply["result"]["tools"].is_array());
 }
 
 #[tokio::test]
@@ -743,7 +1075,7 @@ async fn five_concurrent_runs_share_pacer_and_brave_rps_queue_with_fast_control_
         arguments["input"] = json!(format!("w{idx}"));
         arguments["wait_seconds"] = json!(30);
         set.spawn(async move {
-            let (_, _, raw) = post_rpc(
+            let (_, reply) = post_rpc(
                 &c,
                 &url,
                 Some(&s),
@@ -755,7 +1087,7 @@ async fn five_concurrent_runs_share_pacer_and_brave_rps_queue_with_fast_control_
                 }),
             )
             .await;
-            serde_json::from_str::<Value>(&raw).expect("json")
+            reply
         });
     }
 
@@ -778,6 +1110,10 @@ async fn five_concurrent_runs_share_pacer_and_brave_rps_queue_with_fast_control_
             val["result"]["structuredContent"]["output"],
             "LLM_OK+Runvil"
         );
+        let progress = &val["result"]["structuredContent"]["progress"];
+        assert_eq!(progress["rounds"], 2, "{progress}");
+        assert_eq!(progress["prompt_tokens"], 24, "{progress}");
+        assert_eq!(progress["completion_tokens"], 8, "{progress}");
     }
 
     let times = search_times.lock().expect("lock").clone();
@@ -791,8 +1127,8 @@ async fn five_concurrent_runs_share_pacer_and_brave_rps_queue_with_fast_control_
         "expected shared 5 RPS Brave spacing (>=700ms across 5 calls), got {span:?}"
     );
 
-    // The environment-only job must inherit neither the vault key nor its
-    // fast role. The following default job must see the rotated key.
+    // Only the daemon configures credential policy. Reject the attempted
+    // override before admission. The next default job sees the rotated key.
     std::fs::write(
         &prompt,
         "---\nname: probe\ndescription: Probe\nrunvil: 0\n---\n\n\
@@ -814,7 +1150,9 @@ async fn five_concurrent_runs_share_pacer_and_brave_rps_queue_with_fast_control_
         args["wait_seconds"] = json!(30);
         let value = call_tool(&client, &handle, &sid, id, "runvil_run", args).await;
         if id == 201 {
-            assert_eq!(value["result"]["structuredContent"]["code"], "cli.usage");
+            let error = &value["result"]["structuredContent"];
+            assert_eq!(error["diagnostic"]["code"], "cli.usage");
+            assert!(error.get("job_id").is_none());
             continue;
         }
         assert_eq!(
@@ -961,15 +1299,12 @@ async fn five_search_only_jobs_share_brave_spacing_and_pin_credentials() {
     let (sid, _) = init_session(&client, &handle).await;
     // Select direct routing without letting model pacing space the searches.
     let run = |id, input: &str, no_keyring: bool| {
-        call_tool(
-            &client,
-            &handle,
-            &sid,
-            id,
-            "runvil_run",
-            json!({"prompt": prompt, "input": input, "model": "openai/unused",
-                   "no_keyring": no_keyring, "wait_seconds": 30}),
-        )
+        let mut args =
+            json!({"prompt":prompt,"input":input,"model":"openai/unused","wait_seconds":30});
+        if no_keyring {
+            args["no_keyring"] = json!(true);
+        }
+        call_tool(&client, &handle, &sid, id, "runvil_run", args)
     };
     let start = tokio::sync::Barrier::new(5);
     let job = |id| {
@@ -1010,7 +1345,7 @@ async fn five_search_only_jobs_share_brave_spacing_and_pin_credentials() {
     );
     assert_search_error(&run(9, "rejected", false).await, "403");
     assert_eq!(
-        run(10, "environment", true).await["result"]["structuredContent"]["code"],
+        run(10, "environment", true).await["result"]["structuredContent"]["diagnostic"]["code"],
         "cli.usage"
     );
     assert!(store.remove("brave").expect("remove Brave key"));
@@ -1020,7 +1355,7 @@ async fn five_search_only_jobs_share_brave_spacing_and_pin_credentials() {
     );
     std::fs::write(creds.join("credentials.vault.toml"), "[").expect("break vault");
     assert_eq!(
-        run(12, "environment", true).await["result"]["structuredContent"]["code"],
+        run(12, "environment", true).await["result"]["structuredContent"]["diagnostic"]["code"],
         "cli.usage"
     );
     handle.shutdown().await;
@@ -1112,6 +1447,13 @@ async fn failed_journaled_run_forensics_windowed_events_store_read_and_replay() 
     )
     .await;
     assert_eq!(failed["result"]["isError"], true);
+    let failure = &failed["result"]["structuredContent"];
+    assert_eq!(failure["status"], "failed");
+    assert_eq!(failure["run_id"], 1);
+    assert_eq!(failure["journal"], json!(journal));
+    assert!(failure["diagnostic"]["code"].is_string());
+    assert!(failure["job_id"].is_string());
+    assert!(failure["next_step"].is_string());
 
     let summary = call_tool(
         &client,
@@ -1120,19 +1462,21 @@ async fn failed_journaled_run_forensics_windowed_events_store_read_and_replay() 
         3,
         "runvil_inspect",
         json!({
-            "run_id": 1,
-            "journal": journal.to_string_lossy(),
+            "run_id": failure["run_id"],
+            "journal": failure["journal"],
             "read_store": "artifact.md"
         }),
     )
     .await;
     let sc = &summary["result"]["structuredContent"];
+    assert_eq!(sc["journal"], failure["journal"]);
+    assert_eq!(sc["run"]["run_id"], failure["run_id"]);
     assert_eq!(sc["failure"]["failing_section"], "Step2");
+    let hint = sc["failure"]["replay_hint"].as_str().expect("replay hint");
+    assert!(hint.contains("until_before=\"Step2\""), "{hint}");
     assert!(
-        sc["failure"]["replay_hint"]
-            .as_str()
-            .expect("h")
-            .contains("until_before=\"Step2\"")
+        hint.contains("prompt=") && hint.contains("runvil_replay"),
+        "{hint}"
     );
     assert_eq!(sc["store_file"]["text"], "saved_stage_1");
 
@@ -1145,12 +1489,67 @@ async fn failed_journaled_run_forensics_windowed_events_store_read_and_replay() 
         json!({
             "run_id": 1,
             "journal": journal.to_string_lossy(),
-            "view": "events",
+            "manifest": true,
+            "events": true,
+            "rounds": true,
             "tail": 3
         }),
     )
     .await;
-    assert_eq!(ev["result"]["structuredContent"]["events"]["returned"], 3);
+    let views = &ev["result"]["structuredContent"];
+    assert_eq!(views["events"]["returned"], 3);
+    assert_eq!(views["rounds"]["returned"], 0);
+    assert!(views["manifest"].is_object());
+
+    let call = |id, name, args| call_tool(&client, &handle, &sid, id, name, args);
+    let dest = temp.path().join("export");
+    for (id, (name, args)) in (12..).zip([
+        ("runvil_inspect", json!({"journal":journal})),
+        ("runvil_inspect", json!({"run_id":1})),
+        (
+            "runvil_inspect",
+            json!({"journal":journal,"run_id":1,"dump_store":dest}),
+        ),
+        ("runvil_replay", json!({"run_id":1,"offline":true})),
+        (
+            "runvil_replay",
+            json!({"journal":journal,"run_id":1,"step":"typo","offline":true}),
+        ),
+        (
+            "runvil_run",
+            json!({"prompt":prompt,"journal":journal,"offline":"true"}),
+        ),
+    ]) {
+        let invalid = call(id, name, args).await;
+        assert_eq!(invalid["result"]["isError"], true, "{invalid}");
+        let error = &invalid["result"]["structuredContent"];
+        assert_eq!(error["diagnostic"]["code"], "cli.usage", "{invalid}");
+        assert!(error.get("job_id").is_none());
+    }
+    assert!(!dest.exists());
+    let listed = call(9, "runvil_runs", json!({"journal":journal})).await;
+    let listing = &listed["result"]["structuredContent"];
+    assert_eq!(listing["journal"], json!(journal));
+    assert_eq!(listing["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(listing["runs"][0]["run_id"], failure["run_id"]);
+    assert_eq!(listing["runs"][0]["status"], "failed");
+
+    let export = json!({"journal":journal,"run_id":1,"directory":dest});
+    let written = call(10, "runvil_export", export.clone()).await;
+    assert_eq!(
+        written["result"]["structuredContent"]["file_count"], 1,
+        "{written}"
+    );
+    let artifact = dest.join("store/0/artifact.md");
+    assert_eq!(std::fs::read_to_string(&artifact).unwrap(), "saved_stage_1");
+    std::fs::write(&artifact, "edited").unwrap();
+    let conflict = call(11, "runvil_export", export).await;
+    assert_eq!(conflict["result"]["isError"], true, "{conflict}");
+    assert_eq!(
+        conflict["result"]["structuredContent"]["diagnostic"]["code"],
+        "journal.export_failed"
+    );
+    assert_eq!(std::fs::read_to_string(&artifact).unwrap(), "edited");
 
     std::fs::write(
         &prompt,
@@ -1188,6 +1587,11 @@ async fn failed_journaled_run_forensics_windowed_events_store_read_and_replay() 
     )
     .await;
     assert_eq!(rep["result"]["structuredContent"]["status"], "completed");
+    assert_eq!(rep["result"]["structuredContent"]["run_id"], 2);
+    assert_eq!(
+        rep["result"]["structuredContent"]["journal"],
+        json!(journal)
+    );
     assert_eq!(
         rep["result"]["structuredContent"]["output"],
         "REPLAYED:saved_stage_1"
@@ -1201,8 +1605,8 @@ async fn failed_journaled_run_forensics_windowed_events_store_read_and_replay() 
         7,
         "runvil_replay",
         json!({
-            "run_id": 2,
-            "journal": journal.to_string_lossy(),
+            "run_id": rep["result"]["structuredContent"]["run_id"],
+            "journal": rep["result"]["structuredContent"]["journal"],
             "workdir": temp.path().join("missing"),
             "wait_seconds": 10
         }),
@@ -1223,8 +1627,12 @@ async fn sse_progress_notifications_are_monotonic_and_precede_final_response() {
     std::fs::write(
         &prompt,
         "---\nname: prog\ndescription: Progress\nrunvil: 0\n---\n\n\
-         ## One\n\n```lua\nlog('phase-1')\n```\n\n\
-         ## Two\n\n```lua\nlog('phase-2')\nreturn 'ALL_DONE'\n```\n",
+         ## One\n\n```lua\nlog('phase-1')\n\
+         local h = tasks.spawn('../Park')\n\
+         tasks.join({ h }, { timeout = 0.35 })\n\
+         tasks.cancel(h)\n```\n\n\
+         ## Two\n\n```lua\nlog('phase-2')\nreturn 'ALL_DONE'\n```\n\n\
+         ## Park\n\n```lua\ntasks.receive()\n```\n",
     )
     .expect("w");
 
@@ -1242,8 +1650,9 @@ async fn sse_progress_notifications_are_monotonic_and_precede_final_response() {
     let resp = client
         .post(handle.mcp_url())
         .header("content-type", "application/json")
-        .header("accept", "application/json, text/event-stream")
+        .header("accept", ACCEPT_BOTH)
         .header("mcp-session-id", &sid)
+        .header("mcp-protocol-version", LEGACY)
         .json(&json!({
             "jsonrpc": "2.0",
             "id": 77,
@@ -1283,15 +1692,11 @@ async fn sse_progress_notifications_are_monotonic_and_precede_final_response() {
     );
 
     let body = resp.text().await.expect("body");
-    let frames: Vec<Value> = body
-        .lines()
-        .filter_map(|line| line.strip_prefix("data: "))
-        .map(|raw| serde_json::from_str::<Value>(raw).expect("sse json"))
-        .collect();
+    let frames = sse_frames(&body);
     assert!(!frames.is_empty(), "expected at least final SSE frame");
 
     let mut saw_final = false;
-    let mut last_progress = 0_u64;
+    let mut last_progress = 0.0;
     for frame in &frames {
         if frame.get("method").and_then(Value::as_str) == Some("notifications/progress") {
             assert!(
@@ -1299,22 +1704,24 @@ async fn sse_progress_notifications_are_monotonic_and_precede_final_response() {
                 "progress notification arrived AFTER final response!"
             );
             assert_eq!(frame["params"]["progressToken"], "pt-77");
-            let p = frame["params"]["progress"].as_u64().expect("u64");
+            let p = frame["params"]["progress"].as_f64().expect("progress");
             assert!(p > last_progress, "progress must strictly increase");
             last_progress = p;
         } else {
+            assert!(!saw_final, "duplicate response");
             assert_eq!(frame["id"], 77);
             assert_eq!(frame["result"]["structuredContent"]["output"], "ALL_DONE");
             saw_final = true;
         }
     }
+    assert!(last_progress > 0.0, "missing progress: {body}");
     assert!(saw_final, "missing final JSON-RPC response frame");
 
     handle.shutdown().await;
 }
 
 #[tokio::test]
-async fn documented_workspace_is_session_bound_immutable_and_optional() {
+async fn documented_workspace_is_transferable_immutable_and_optional() {
     let handle = start_server(ServeOptions {
         port: 0,
         no_keyring: true,
@@ -1324,9 +1731,10 @@ async fn documented_workspace_is_session_bound_immutable_and_optional() {
     .await
     .unwrap();
     let client = loopback_client();
-    let (sid, init) = init_session(&client, &handle).await;
-    let (other, _) = init_session(&client, &handle).await;
-    assert!(init.to_string().contains("runvil_get_workspace"));
+    let (sid, _) = init_session(&client, &handle).await;
+    let peer = loopback_client();
+    let (other, _) = init_session(&peer, &handle).await;
+    let transfer = |id, name, args| call_tool(&peer, &handle, &other, id, name, args);
     let call = |id, name, args| call_tool(&client, &handle, &sid, id, name, args);
     let index = call(2, "runvil_doc", json!({})).await;
     assert!(index.to_string().contains("workspaces"));
@@ -1335,42 +1743,41 @@ async fn documented_workspace_is_session_bound_immutable_and_optional() {
         .as_str()
         .unwrap()
         .replace("\r\n", "\n");
+    let guide = include_str!("../../../docs/workspaces.md").replace("\r\n", "\n");
+    assert!(docs.contains(guide.trim()));
+    assert!(docs.contains("runvil_get_workspace"));
     let dir = TempDir::new().unwrap();
     for (name, block) in ["main.md", "hello.md"]
         .into_iter()
-        .zip(docs.split("\x60\x60\x60\x60markdown\n").skip(1))
+        .zip(guide.split("````markdown\n").skip(1))
     {
-        std::fs::write(
-            dir.path().join(name),
-            block.split("\x60\x60\x60\x60").next().unwrap(),
-        )
-        .unwrap();
+        std::fs::write(dir.path().join(name), block.split_once("````").unwrap().0).unwrap();
     }
-    let opened = call(4, "runvil_open", json!({"directory":dir.path()})).await;
-    let id = opened["result"]["structuredContent"]["workspace"]
-        .as_str()
-        .unwrap();
-    let key = json!({"workspace":id});
-    let info = call(5, "runvil_get_workspace", key.clone()).await;
-    let properties = &info["result"]["structuredContent"];
-    assert_eq!(properties["prompts"], json!(["hello.md", "main.md"]));
-    assert!(properties["config"].is_null());
-    assert_eq!(properties["workspace"], id);
-    let foreign = call_tool(
-        &client,
-        &handle,
-        &other,
-        6,
-        "runvil_get_workspace",
-        key.clone(),
+    let once = call(
+        4,
+        "runvil_run",
+        json!({"workspace":dir.path(),"prompt":"main.md","offline":true}),
     )
     .await;
     assert_eq!(
-        foreign["result"]["structuredContent"]["code"],
-        "workspace.unknown"
+        once["result"]["structuredContent"]["output"], "hello",
+        "{once}"
     );
-    let args = json!({"workspace":id,"prompt":"main.md"});
-    let checked = call(7, "runvil_check", args).await;
+    let opened = call(5, "runvil_open", json!({"directory":dir.path()})).await;
+    let snapshot = &opened["result"]["structuredContent"];
+    assert_eq!(snapshot["prompts"], json!(["hello.md", "main.md"]));
+    let id = snapshot["workspace_id"].as_str().unwrap();
+    let key = json!({"workspace_id":id});
+    let info = call(6, "runvil_get_workspace", key.clone()).await;
+    let properties = &info["result"]["structuredContent"];
+    assert_eq!(properties["prompts"], json!(["hello.md", "main.md"]));
+    assert!(properties["config"].is_null());
+    assert_eq!(properties["workspace_id"], id);
+    let foreign = transfer(2, "runvil_get_workspace", key.clone()).await;
+    assert_eq!(&foreign["result"]["structuredContent"], properties);
+    let args = json!({"workspace_id":id,"prompt":"main.md"});
+    let checked = transfer(3, "runvil_check", args).await;
+    assert_eq!(checked["result"]["structuredContent"]["ok"], true);
     assert_eq!(
         checked["result"]["structuredContent"]["included_prompts"], 1,
         "{checked}"
@@ -1378,28 +1785,58 @@ async fn documented_workspace_is_session_bound_immutable_and_optional() {
     let source = std::fs::read_to_string(dir.path().join("hello.md")).unwrap();
     std::fs::write(dir.path().join("hello.md"), "broken").unwrap();
     let invalid = call(
-        8,
+        7,
         "runvil_run",
-        json!({"workspace":id,"prompt":"../main.md","offline":true}),
+        json!({"workspace_id":id,"prompt":"../main.md","offline":true}),
     )
     .await;
     assert_eq!(invalid["result"]["isError"], true);
-    let result = call(
-        9,
-        "runvil_run",
-        json!({"workspace":id,"prompt":"main.md","offline":true}),
-    )
-    .await;
+    let retry_key = "d567374f-b99a-439b-ba77-837ad095f335";
+    let journal = dir.path().join("runs.db");
+    let args = json!({
+        "workspace_id":id,"prompt":"main.md","offline":true,
+        "retry_key":retry_key,"journal":journal,"wait_seconds":0
+    });
+    let (first, second) = tokio::join!(
+        call(8, "runvil_run", args.clone()),
+        transfer(4, "runvil_run", args.clone())
+    );
+    let job_id = first["result"]["structuredContent"]["job_id"]
+        .as_str()
+        .unwrap();
+    assert_eq!(second["result"]["structuredContent"]["job_id"], job_id);
+    // Exercise conflicts while the workspace is still valid. A stale
+    // snapshot rejection would not establish the retry key was checked.
+    let mut changed = args.clone();
+    changed["prompt"] = json!("hello.md");
+    let conflict = call(9, "runvil_run", changed).await;
+    assert_eq!(conflict["result"]["isError"], true);
+    assert!(!conflict.to_string().contains(retry_key));
+    let closed = transfer(5, "runvil_close", key.clone()).await;
+    assert_eq!(closed["result"]["structuredContent"]["closed"], true);
+    let stale = call(10, "runvil_get_workspace", key).await;
+    assert_eq!(
+        stale["result"]["structuredContent"]["diagnostic"]["code"],
+        "workspace.unknown"
+    );
+    // A lost reply is recoverable even after the snapshot is closed.
+    let mut retry = args;
+    retry["wait_seconds"] = json!(10);
+    let result = transfer(6, "runvil_run", retry).await;
+    assert_eq!(result["result"]["structuredContent"]["job_id"], job_id);
     assert_eq!(
         result["result"]["structuredContent"]["output"], "hello",
         "{result}"
     );
-    let closed = call(10, "runvil_close", key.clone()).await;
-    assert_eq!(closed["result"]["structuredContent"]["closed"], true);
-    let stale = call(11, "runvil_get_workspace", key).await;
+    assert!(!result.to_string().contains(retry_key));
+    let list = call(11, "runvil_runs", json!({"journal":journal})).await;
+    let runs = list["result"]["structuredContent"]["runs"]
+        .as_array()
+        .unwrap();
+    assert_eq!(runs.len(), 1);
     assert_eq!(
-        stale["result"]["structuredContent"]["code"],
-        "workspace.unknown"
+        runs[0]["run_id"],
+        result["result"]["structuredContent"]["run_id"]
     );
     let inline = call(12, "runvil_run", json!({"source":source,"offline":true})).await;
     assert_eq!(

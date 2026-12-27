@@ -1,36 +1,23 @@
 //! Journal run listing and single-run inspection entry points.
+//!
+//! ## Invariants
+//!
+//! - The Host owns journal reads, redaction, windowing and snapshot export.
+//! - Only the explicit dump shortcut requests a write during local inspection.
 
 mod json;
 mod table;
 mod text;
 
-use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::io;
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
 
 use agent_host::{InspectKind, InspectQuery, Redactor};
-use runvil::harness::{RecordKind, RunId};
-use runvil_journal::{
-    CallUsage, Journal, JournalError, MaterializedFiles, RunInfo, RunUsageReport, SectionSpan,
-    SectionUsage, StoredRecord, TokenTotals,
-};
-use serde_json::{Map, Value};
+use runvil_journal::TokenTotals;
+use serde_json::Value;
 
-use crate::cli::{InspectArchiveArgs, InspectArgs, RunsArgs};
+use crate::cli::{InspectArgs, RunsArgs};
 use crate::diagnostics::{Diagnostic, ExitKind};
-
-#[derive(Debug)]
-struct InspectView<'a> {
-    info: &'a RunInfo,
-    stored_records: &'a [StoredRecord],
-    timeline: &'a [SectionSpan],
-    usage: &'a RunUsageReport,
-    diff_base: Option<(RunId, &'a RunUsageReport)>,
-    files: &'a MaterializedFiles,
-    dumped: Option<&'a (PathBuf, Vec<PathBuf>)>,
-}
 
 #[must_use]
 pub(crate) fn format_recorded_run_line(run_id: i64, usage: Option<&TokenTotals>) -> String {
@@ -39,28 +26,10 @@ pub(crate) fn format_recorded_run_line(run_id: i64, usage: Option<&TokenTotals>)
 
 pub(crate) async fn run_list(args: &RunsArgs, redactor: &Redactor) -> Result<String, Diagnostic> {
     let path = agent_host::resolve_journal_path(args.journal.as_deref());
-    let Some(journal) = Journal::open_read_only(&path)
-        .await
-        .map_err(|error| Diagnostic::from_journal_error("journal.open_failed", &error))?
-    else {
-        if args.json {
-            return Ok(String::from("[]"));
-        }
-        return Ok(format!("no runs recorded in {}", path.display()));
-    };
-
-    let mut runs = journal
-        .runs()
-        .await
-        .map_err(|error| Diagnostic::from_journal_error("journal.read_failed", &error))?;
-
     if args.json {
-        for info in &mut runs {
-            redactor.redact_run_info(info);
-        }
-        return Ok(json::render_runs_json(&runs, redactor));
+        return json::pretty(&agent_host::list_runs_json(Some(&path), redactor).await?);
     }
-
+    let runs = agent_host::list_runs(Some(&path), redactor).await?;
     if runs.is_empty() {
         return Ok(format!("no runs recorded in {}", path.display()));
     }
@@ -72,137 +41,68 @@ pub(crate) async fn run_inspect(
     args: &InspectArgs,
     redactor: &Redactor,
 ) -> Result<String, Diagnostic> {
-    let path = agent_host::resolve_journal_path(args.journal.as_deref());
-    let Some(journal) = Journal::open_read_only(&path)
-        .await
-        .map_err(|error| Diagnostic::from_journal_error("journal.open_failed", &error))?
-    else {
-        return Err(Diagnostic::journal_not_found(&path));
-    };
-
-    let (mut info, mut all_stored) = tokio::try_join!(
-        journal.run_info(args.run_id),
-        journal.stored_records(args.run_id),
-    )
-    .map_err(|error| Diagnostic::from_journal_error("journal.read_failed", &error))?;
-
-    redactor.redact_run_info(&mut info);
-    let limit = args
-        .at
-        .map_or(all_stored.len(), |seq| seq.min(all_stored.len()));
-    let stored_slice = &mut all_stored[..limit];
-    let plain_slice = stored_slice
-        .iter()
-        .map(|stored| stored.record.clone())
-        .collect::<Vec<_>>();
-    let timeline = runvil_journal::section_timeline(&plain_slice);
     let query = InspectQuery {
         at: args.at,
         task: args.task_id.clone(),
+        diff: args.diff,
+        read_store: args.archive.read_store.clone(),
+        read_vfs: args.archive.read_vfs.clone(),
         from_seq: args.archive.from_seq,
         limit: args.archive.limit.map(NonZeroUsize::get),
         tail: args.archive.tail.map(NonZeroUsize::get),
         max_bytes: args.archive.max_bytes.map(NonZeroUsize::get),
         ..InspectQuery::summary(args.run_id, args.journal.clone())
     };
-    let views = archive_views(&args.archive);
-    let archive = query
-        .archive_fields(&journal, stored_slice, &views, redactor)
-        .await?;
-    let files = query.files(&journal, &plain_slice).await?;
-    let usage = runvil_journal::summarize_usage(stored_slice, None, args.task_id.as_deref())
-        .with_replayed_records(info.replayed_records);
-    prepare_compact_rows(args, stored_slice, redactor);
-
-    let diff_base = if let Some(base_id) = args.diff {
-        let base_usage = journal
-            .usage_report(base_id, None, args.task_id.as_deref())
-            .await
-            .map_err(|error| Diagnostic::from_journal_error("journal.read_failed", &error))?;
-        Some((base_id, base_usage))
-    } else {
-        None
-    };
-
-    let (files, dumped) = export_if_requested(files, args.archive.dump_store.as_deref()).await?;
-
-    let view = InspectView {
-        info: &info,
-        stored_records: stored_slice,
-        timeline: &timeline,
-        usage: &usage,
-        diff_base: diff_base.as_ref().map(|(id, rep)| (*id, rep)),
-        files: &files,
-        dumped: dumped.as_ref(),
+    let views = inspect_views(args);
+    let report = match args.archive.dump_store.as_deref() {
+        Some(dir) => query.report_and_export(&views, dir, redactor).await?,
+        None => query.report(&views, redactor).await?,
     };
 
     if args.json {
-        let summary = json::render_inspect_json(args, &view, redactor)?;
-        if archive.is_empty() {
-            return Ok(summary);
-        }
-        let mut root: Map<String, Value> =
-            serde_json::from_str(&summary).map_err(|err| json_error(&err))?;
-        drop(summary);
-        root.extend(archive);
-        return serde_json::to_string_pretty(&root).map_err(|err| json_error(&err));
+        return json::render_inspect_json(report, redactor);
     }
 
-    let mut out = text::render_inspect_text(args, &view, redactor);
-    for (section, value) in archive {
+    let mut out = text::render_inspect_text(args, &report, redactor);
+    for section in ["details", "manifest", "rounds", "source_index", "sources"] {
+        let Some(value) = report.fields.get(section) else {
+            continue;
+        };
         let _ = write!(out, "\n\n{section}:");
         if value.is_null() {
             out.push_str(" unavailable in this journal");
         } else if section == "sources" {
-            write_sources(&mut out, &value);
+            write_sources(&mut out, value);
         } else {
             out.push('\n');
-            out.push_str(&serde_json::to_string_pretty(&value).map_err(|err| json_error(&err))?);
+            out.push_str(&json::pretty(value)?);
         }
     }
     Ok(out)
 }
 
-fn prepare_compact_rows(args: &InspectArgs, rows: &mut [StoredRecord], redactor: &Redactor) {
-    if args.events {
-        InspectQuery::compact_events(rows);
-    }
-    if args.effects {
-        InspectQuery::compact_effects(rows);
-    }
-    // The text renderer previews only the beginning of each payload. Match
-    // secrets against the whole value first, before a preview can split one.
-    if !args.json && (args.events || args.effects) {
-        for row in rows {
-            let record = &mut row.record;
-            let selected = if record.kind == RecordKind::Event {
-                args.events
-            } else {
-                args.effects
-            };
-            if selected && task_matches(args.task_id.as_deref(), &record.task_id) {
-                record.payload = redactor.redact_json(&record.payload);
-            }
+fn inspect_views(args: &InspectArgs) -> Vec<InspectKind> {
+    let mut views = Vec::new();
+    for (enabled, view) in [
+        (args.usage, InspectKind::Usage),
+        (args.events, InspectKind::Events),
+        (args.effects, InspectKind::Effects),
+        (args.store, InspectKind::Store),
+        (args.vfs, InspectKind::Vfs),
+        (args.archive.manifest, InspectKind::Manifest),
+        (args.archive.sources, InspectKind::Sources),
+        (args.archive.rounds, InspectKind::Rounds),
+        (args.archive.details, InspectKind::Details),
+    ] {
+        if enabled {
+            views.push(view);
         }
     }
-}
-
-fn archive_views(args: &InspectArchiveArgs) -> Vec<InspectKind> {
-    let mut views = Vec::new();
-    if args.manifest {
-        views.push(InspectKind::Manifest);
+    if let Some(n) = args.top {
+        views.push(InspectKind::Top(n.get()));
     }
-    if args.sources {
-        views.push(InspectKind::Sources);
-    }
-    if let Some(name) = &args.source {
+    if let Some(name) = &args.archive.source {
         views.push(InspectKind::Source(name.clone()));
-    }
-    if args.rounds {
-        views.push(InspectKind::Rounds);
-    }
-    if args.details {
-        views.push(InspectKind::Details);
     }
     views
 }
@@ -239,76 +139,6 @@ fn json_error(error: &serde_json::Error) -> Diagnostic {
     )
 }
 
-async fn export_if_requested(
-    files: MaterializedFiles,
-    dump_dir: Option<&Path>,
-) -> Result<(MaterializedFiles, Option<(PathBuf, Vec<PathBuf>)>), Diagnostic> {
-    let Some(dir) = dump_dir else {
-        return Ok((files, None));
-    };
-    let target_dir = dir.to_path_buf();
-    let export_dir = target_dir.clone();
-    let (files, export_res) = tokio::task::spawn_blocking(move || {
-        let exported = files.export(&export_dir);
-        (files, exported)
-    })
-    .await
-    .map_err(|join_err| {
-        Diagnostic::from_journal_error(
-            "journal.export_failed",
-            &JournalError::Io {
-                context: String::from("join store export task"),
-                source: io::Error::other(join_err.to_string()),
-            },
-        )
-    })?;
-    let exported = export_res
-        .map_err(|error| Diagnostic::from_journal_error("journal.export_failed", &error))?;
-    Ok((files, Some((target_dir, exported))))
-}
-
-fn rank_top_calls(calls: &[CallUsage], top_n: usize) -> Vec<&CallUsage> {
-    let mut refs = calls.iter().collect::<Vec<_>>();
-    refs.sort_unstable_by(|a, b| {
-        let a_billed = u64::from(a.uncached_prompt_tokens) + u64::from(a.completion_tokens);
-        let b_billed = u64::from(b.uncached_prompt_tokens) + u64::from(b.completion_tokens);
-        b_billed
-            .cmp(&a_billed)
-            .then_with(|| {
-                let a_tot = u64::from(a.prompt_tokens) + u64::from(a.completion_tokens);
-                let b_tot = u64::from(b.prompt_tokens) + u64::from(b.completion_tokens);
-                b_tot.cmp(&a_tot)
-            })
-            .then_with(|| b.e2e_ms.unwrap_or(0.0).total_cmp(&a.e2e_ms.unwrap_or(0.0)))
-            .then_with(|| a.seq.cmp(&b.seq))
-    });
-    refs.truncate(top_n);
-    refs
-}
-
-fn align_section_pairs<'a>(
-    curr: &'a [SectionUsage],
-    base: &'a [SectionUsage],
-) -> Vec<(String, Option<&'a SectionUsage>, Option<&'a SectionUsage>)> {
-    let mut seen = HashSet::<&str>::new();
-    let mut out = Vec::new();
-    for csec in curr {
-        seen.insert(csec.section.as_str());
-        let bsec = base.iter().find(|b| b.section == csec.section);
-        out.push((csec.section.clone(), Some(csec), bsec));
-    }
-    for bsec in base {
-        if !seen.contains(bsec.section.as_str()) {
-            out.push((bsec.section.clone(), None, Some(bsec)));
-        }
-    }
-    out
-}
-
-fn task_matches(filter: Option<&str>, actual: &str) -> bool {
-    filter.is_none_or(|expected| expected == actual)
-}
-
 fn section_display_name(section: &str) -> &str {
     if section.is_empty() {
         "(preamble)"
@@ -319,29 +149,21 @@ fn section_display_name(section: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::fs;
     use std::num::NonZeroUsize;
-    use std::path::PathBuf;
 
-    use runvil::harness::{Record, RecordKind};
-    use runvil_journal::{Launch, RunStatus};
+    use agent_host::{InspectReport, PluginOptions, RunRequest};
+    use runvil::harness::RunId;
+    use runvil_journal::{
+        CallUsage, Journal, Launch, RunInfo, RunStatus, RunUsageReport, SectionSpan, SectionUsage,
+    };
     use runvil_types::Timestamp;
     use serde_json::{Value, json};
     use tempfile::TempDir;
 
     use super::*;
+    use crate::cli::InspectArchiveArgs;
     use crate::diagnostics::{ErrorFormat, ExitKind};
-
-    struct SampleFixture {
-        info: RunInfo,
-        records: Vec<StoredRecord>,
-        timeline: Vec<SectionSpan>,
-        usage: RunUsageReport,
-        base_usage: RunUsageReport,
-        files: MaterializedFiles,
-        dumped: (PathBuf, Vec<PathBuf>),
-    }
 
     #[test]
     fn formats_recorded_run_line_with_and_without_usage() {
@@ -401,13 +223,6 @@ mod tests {
         assert_eq!(table::fmt_u128(0), "0");
         assert_eq!(table::fmt_u64(12_345_678), "12,345,678");
         assert_eq!(table::fmt_usize(1_000), "1,000");
-
-        assert_eq!(table::signed_delta(10, 10), 0);
-        assert_eq!(table::signed_delta(25, 10), 15);
-        assert_eq!(table::signed_delta(10, 25), -15);
-        assert_eq!(table::signed_delta(u128::MAX, 0), i64::MAX);
-        assert_eq!(table::signed_delta(0, u128::MAX), i64::MIN);
-        assert_eq!(table::signed_delta(0, 9_223_372_036_854_775_808), i64::MIN);
     }
 
     #[test]
@@ -424,29 +239,39 @@ mod tests {
 
     #[test]
     fn ranks_top_calls_and_aligns_sections() {
-        let calls = vec![
+        let mut report = sample_report(true);
+        report.top = Some(2);
+        report.usage.calls = vec![
             sample_call(5, "", 1_000, 500, 200, Some(500.0)),
             sample_call(2, "Work", 2_000, 1_500, 200, Some(900.0)),
             sample_call(1, "Synth", 800, 0, 100, Some(100.0)),
         ];
         // seq 1 billed=900; seq 2 & 5 both billed=700, seq 2 wins on total prompt+out (2200 > 1200).
-        let ranked = rank_top_calls(&calls, 2);
+        let ranked = report.top_calls().unwrap();
         assert_eq!(ranked.len(), 2);
         assert_eq!(ranked[0].seq, 1);
         assert_eq!(ranked[1].seq, 2);
 
-        let curr = vec![sample_section("", 1), sample_section("Step2", 2)];
-        let base = vec![sample_section("Step1", 1), sample_section("Step2", 1)];
-        let pairs = align_section_pairs(&curr, &base);
-        let names = pairs.iter().map(|(n, _, _)| n.as_str()).collect::<Vec<_>>();
+        report.usage.sections = vec![sample_section("", 1), sample_section("Step2", 2)];
+        report.diff_base.as_mut().unwrap().1.sections =
+            vec![sample_section("Step1", 1), sample_section("Step2", 1)];
+        let pairs = report.section_pairs();
+        let names = pairs.iter().map(|(n, _, _)| *n).collect::<Vec<_>>();
         assert_eq!(names, ["", "Step2", "Step1"]);
         assert!(pairs[0].1.is_some() && pairs[0].2.is_none());
         assert!(pairs[1].1.is_some() && pairs[1].2.is_some());
         assert!(pairs[2].1.is_none() && pairs[2].2.is_some());
+        let result = report.into_json(&Redactor::default());
+        assert_eq!(result["usage"]["top_calls"][0]["seq"], 1);
+        let diff = &result["diff"]["sections"];
+        assert_eq!(diff[0]["in_base"], false);
+        assert_eq!(diff[1]["calls_delta"], 1);
+        assert_eq!(diff[2]["calls_delta"], -1);
+        assert_eq!(diff[2]["in_current"], false);
     }
 
     #[test]
-    fn renders_runs_list_in_text_and_json_with_redaction() {
+    fn renders_runs_list_in_text_with_redaction() {
         let redactor = Redactor::new([String::from("secret-tok-99")]);
         let runs = vec![
             RunInfo {
@@ -491,34 +316,14 @@ mod tests {
             )
         );
 
-        let json_out = json::render_runs_json(&runs, &redactor);
-        assert!(!json_out.contains("secret-tok-99"));
-        let parsed: Value = serde_json::from_str(&json_out).unwrap();
-        assert_eq!(parsed[0]["ended_at_ms"], json!(2_000));
-        assert_eq!(parsed[1]["parent_run_id"], json!(1));
-        assert_eq!(parsed[1]["args"], json!("{\"k\":\"[REDACTED]\"}"));
+        assert!(!text_out.contains("secret-tok-99"));
     }
 
     #[test]
     fn renders_inspect_summary_and_detailed_views_in_text_and_json() {
-        let fx = sample_fixture();
         let redactor = Redactor::new([String::from("top-secret-42")]);
-        let view = InspectView {
-            info: &fx.info,
-            stored_records: &fx.records,
-            timeline: &fx.timeline,
-            usage: &fx.usage,
-            diff_base: Some((RunId::from_raw(1), &fx.base_usage)),
-            files: &fx.files,
-            dumped: Some(&fx.dumped),
-        };
-
-        let mut summary_args = base_inspect_args();
-        let summary_view = InspectView {
-            diff_base: None,
-            dumped: None,
-            ..view
-        };
+        let summary_args = base_inspect_args();
+        let summary_view = sample_report(false);
         let summary_text = text::render_inspect_text(&summary_args, &summary_view, &redactor);
         assert!(!summary_text.contains("top-secret-42"), "{summary_text}");
         assert!(
@@ -534,11 +339,9 @@ mod tests {
             "{summary_text}"
         );
 
-        summary_args.json = true;
-        let idx_doc: Value = serde_json::from_str(
-            &json::render_inspect_json(&summary_args, &summary_view, &redactor).unwrap(),
-        )
-        .unwrap();
+        let idx_doc: Value =
+            serde_json::from_str(&json::render_inspect_json(summary_view, &redactor).unwrap())
+                .unwrap();
         assert_eq!(idx_doc["store_index"]["0"]["note.md"], json!(17));
         assert_eq!(idx_doc["vfs_index"]["raw.bin"], json!(2));
 
@@ -554,6 +357,7 @@ mod tests {
             json: false,
             ..base_inspect_args()
         };
+        let view = sample_report(true);
         let full_text = text::render_inspect_text(&full_args, &view, &redactor);
         assert!(!full_text.contains("top-secret-42"), "{full_text}");
         assert!(full_text.contains("1 replayed, 1 live"), "{full_text}");
@@ -562,13 +366,8 @@ mod tests {
         assert!(full_text.contains("uncached_in=700"), "{full_text}");
         assert!(full_text.contains("dumped: 1 files to snap"), "{full_text}");
 
-        let json_args = InspectArgs {
-            json: true,
-            ..full_args
-        };
         let doc: Value =
-            serde_json::from_str(&json::render_inspect_json(&json_args, &view, &redactor).unwrap())
-                .unwrap();
+            serde_json::from_str(&json::render_inspect_json(view, &redactor).unwrap()).unwrap();
         assert_eq!(doc["usage"]["calls"].as_array().unwrap().len(), 2);
         assert_eq!(doc["usage"]["top_calls"].as_array().unwrap().len(), 1);
         assert_eq!(doc["diff"]["base_run_id"], json!(1));
@@ -585,7 +384,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn handles_missing_and_empty_journals_and_exports_files_async() {
+    async fn handles_missing_and_empty_journals() {
         let temp = TempDir::new().unwrap();
         let redactor = Redactor::default();
         let missing_path = temp.path().join("missing.db");
@@ -641,19 +440,160 @@ mod tests {
         .unwrap_err();
         assert_eq!(unknown_err.exit_kind(), ExitKind::Runtime);
         assert_eq!(unknown_err.code(), "journal.read_failed");
+    }
 
-        let fx = sample_fixture();
-        let dump_dir = temp.path().join("exported");
-        let (_, dumped) = export_if_requested(fx.files, Some(&dump_dir))
+    async fn offline_recording(dir: &std::path::Path) -> InspectArgs {
+        let prompt = dir.join("inspect.md");
+        let journal = dir.join("runs.db");
+        fs::write(
+            &prompt,
+            "---\nname: inspect\ndescription: Test inspection\nrunvil: 0\nuses: [std]\n\
+             args:\n  type: object\n  additionalProperties: true\n---\n\n\
+             ## Save\n\n```lua\nstore.write('note.md', 'val=top-secret-42')\n\
+             tools.call('std/write', {path='/raw.txt', contents='tool output'})\n\
+             return 'ok'\n```\n",
+        )
+        .unwrap();
+        let mut request = RunRequest {
+            prompt: Some(prompt),
+            workdir: Some(dir.into()),
+            input: Some(agent_host::InputSource::Inline(
+                r#"{"k":"top-secret-42"}"#.into(),
+            )),
+            plugins: PluginOptions {
+                no_user: true,
+                no_system: true,
+                ..PluginOptions::default()
+            },
+            ..RunRequest::default()
+        };
+        request.model.offline = true;
+        request.journal.journal = Some(journal.clone());
+        agent_host::execute(request).await.unwrap();
+        InspectArgs {
+            journal: Some(journal),
+            run_id: RunId::from_raw(1),
+            json: true,
+            ..base_inspect_args()
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_arrays_and_host_windows_share_the_same_recording() {
+        let temp = TempDir::new().unwrap();
+        let redactor = Redactor::new(["top-secret-42".into()]);
+        let mut args = offline_recording(temp.path()).await;
+        args.events = true;
+        args.effects = true;
+        args.store = true;
+        args.vfs = true;
+        args.usage = true;
+        args.top = NonZeroUsize::new(2);
+        args.diff = Some(args.run_id);
+        args.archive.manifest = true;
+        args.archive.rounds = true;
+        args.archive.details = true;
+        args.archive.limit = NonZeroUsize::new(1);
+        args.archive.max_bytes = NonZeroUsize::new(7);
+        let rendered = run_inspect(&args, &redactor).await.unwrap();
+        assert!(!rendered.contains("top-secret-42"));
+        let cli: Value = serde_json::from_str(&rendered).unwrap();
+        let request = json!({
+            "run_id":1, "journal":args.journal, "events":true, "effects":true, "store":true,
+            "vfs":true, "usage":true, "top":2, "diff":1, "manifest":true, "rounds":true,
+            "details":true, "limit":1, "max_bytes":7,
+        });
+        let host = agent_host::inspect_recording(request.as_object().unwrap(), &redactor)
             .await
             .unwrap();
-        let (dir_out, rel_files) = dumped.expect("exported files");
-        assert_eq!(dir_out, dump_dir);
-        assert_eq!(rel_files.len(), 2);
+        for key in ["events", "effects"] {
+            assert_eq!(cli[key], host[key]["records"]);
+            assert_eq!(cli[key].as_array().unwrap().len(), 1);
+            assert_eq!(
+                cli[format!("{key}_window")]["next_from_seq"],
+                host[key]["next_from_seq"]
+            );
+            assert!(host[key]["has_more"].as_bool().unwrap());
+        }
+        for key in [
+            "journal", "run", "usage", "diff", "details", "manifest", "rounds", "stores", "vfs",
+        ] {
+            assert_eq!(cli[key], host[key], "{key}");
+        }
+        assert_eq!(cli["stores"]["0"]["note.md"]["text"], "val=[RE");
+        assert_eq!(cli["vfs"]["raw.txt"]["text"], "tool ou");
+        assert_eq!(cli["diff"]["totals"]["calls_delta"], 0);
+        assert_eq!(cli["usage"]["top_calls"], json!([]));
+        args.store = false;
+        args.vfs = false;
+        args.archive.read_store = Some("0:note.md".into());
+        args.archive.read_vfs = Some("/raw.txt".into());
+        args.archive.limit = None;
+        args.archive.tail = NonZeroUsize::new(1);
+        let tail: Value =
+            serde_json::from_str(&run_inspect(&args, &redactor).await.unwrap()).unwrap();
+        assert_eq!(tail["store_file"]["text"], "val=[RE");
+        assert_eq!(tail["vfs_file"]["text"], "tool ou");
+        assert_eq!(tail["events_window"]["has_more"], false);
+        assert_ne!(tail["events"][0]["seq"], cli["events"][0]["seq"]);
+        args.json = false;
+        let text = run_inspect(&args, &redactor).await.unwrap();
+        assert!(text.contains("val=[RE\n<truncated>"), "{text}");
+        assert!(text.contains("tool ou\n<truncated>"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn dump_shortcut_and_explicit_export_write_original_bytes_only_after_valid_reads() {
+        let temp = TempDir::new().unwrap();
+        let redactor = Redactor::new(["top-secret-42".into()]);
+        let mut args = offline_recording(temp.path()).await;
+        let runs = RunsArgs {
+            journal: args.journal.clone(),
+            json: true,
+            error_format: ErrorFormat::Text,
+        };
+        let listing = run_list(&runs, &redactor).await.unwrap();
+        assert!(!listing.contains("top-secret-42"));
+        let listed: Value = serde_json::from_str(&listing).unwrap();
+        assert!(listed[0]["ended_at_ms"].is_i64());
+        let input: Value = serde_json::from_str(listed[0]["args"].as_str().unwrap()).unwrap();
+        assert_eq!(input["k"], "[REDACTED]");
+        let dir = temp.path().join("exported");
+        args.archive.dump_store = Some(dir.clone());
+        args.archive.read_store = Some("missing".into());
+        let error = run_inspect(&args, &redactor).await.unwrap_err();
+        assert_eq!(error.code(), "inspect.file_not_found");
+        assert!(!dir.exists());
+        args.archive.read_store = None;
+        let dump: Value =
+            serde_json::from_str(&run_inspect(&args, &redactor).await.unwrap()).unwrap();
+        assert_eq!(dump["dumped"]["dir"], json!(dir));
+        assert_eq!(dump["dumped"]["files"].as_array().unwrap().len(), 2);
+        let store = dir.join("store/0/note.md");
+        assert_eq!(fs::read_to_string(&store).unwrap(), "val=top-secret-42");
         assert_eq!(
-            fs::read_to_string(dump_dir.join("store").join("0").join("note.md")).unwrap(),
-            "val=top-secret-42"
+            fs::read_to_string(dir.join("vfs/raw.txt")).unwrap(),
+            "tool output"
         );
+
+        let early = json!({
+            "journal":args.journal, "run_id":1, "directory":temp.path().join("early"), "at":0
+        });
+        let prefix = agent_host::export_recording(early.as_object().unwrap(), &redactor)
+            .await
+            .unwrap();
+        assert_eq!(prefix["file_count"], 0);
+        assert_eq!(prefix["files"], json!([]));
+        let request = json!({"journal":args.journal,"run_id":1,"directory":dir});
+        let export = || agent_host::export_recording(request.as_object().unwrap(), &redactor);
+        let receipt = export().await.unwrap();
+        assert_eq!(receipt["files"], dump["dumped"]["files"]);
+        assert_eq!(receipt["file_count"], 2);
+        fs::write(&store, "different").unwrap();
+        let conflict = export().await.unwrap_err();
+        assert_eq!(conflict.code(), "journal.export_failed");
+        assert!(conflict.prose().contains("partial"));
+        assert_eq!(fs::read_to_string(store).unwrap(), "different");
     }
 
     fn base_inspect_args() -> InspectArgs {
@@ -721,46 +661,7 @@ mod tests {
         }
     }
 
-    fn sample_records() -> Vec<StoredRecord> {
-        vec![
-            StoredRecord {
-                record: Record {
-                    task_id: String::from("0"),
-                    task_seq: 0,
-                    kind: RecordKind::Event,
-                    effect_id: None,
-                    payload: json!({ "kind": "section_started", "section": "" }),
-                },
-                answer: None,
-            },
-            StoredRecord {
-                record: Record {
-                    task_id: String::from("0"),
-                    task_seq: 1,
-                    kind: RecordKind::Answer,
-                    effect_id: Some(1),
-                    payload: json!({ "Chat": { "Ok": { "model": "gpt-5" } } }),
-                },
-                answer: Some(json!({
-                    "Ok": {
-                        "model": "gpt-5",
-                        "metrics": {
-                            "usage": {
-                                "prompt_tokens": 1_000,
-                                "cached_tokens": 300,
-                                "completion_tokens": 200,
-                                "reasoning_tokens": 50,
-                                "total_tokens": 1_200
-                            },
-                            "client": { "e2e_ms": 1_500.0 }
-                        }
-                    }
-                })),
-            },
-        ]
-    }
-
-    fn sample_fixture() -> SampleFixture {
+    fn sample_report(full: bool) -> InspectReport {
         let info = RunInfo {
             id: RunId::from_raw(2),
             launch: Launch {
@@ -809,26 +710,33 @@ mod tests {
             sections: vec![base_sec],
             calls: Vec::new(),
         };
-        let mut chain_files = BTreeMap::new();
-        chain_files.insert(String::from("note.md"), b"val=top-secret-42".to_vec());
-        let mut stores = BTreeMap::new();
-        stores.insert(String::from("0"), chain_files);
-        let mut vfs = BTreeMap::new();
-        vfs.insert(String::from("raw.bin"), vec![0xff, 0x00]);
-        let files = MaterializedFiles { stores, vfs };
-        let dumped = (
-            PathBuf::from("snap"),
-            vec![PathBuf::from("store/0/note.md")],
-        );
-
-        SampleFixture {
+        let mut fields = json!({
+            "store_index":{"0":{"note.md":17}},
+            "vfs_index":{"raw.bin":2},
+        });
+        if full {
+            fields["effects"] = json!({"records":[{
+                "kind":"answer", "seq":1, "task_seq":1, "task_id":"0",
+                "payload":{"Chat":{"Ok":{"model":"gpt-5"}}},
+                "metrics": {
+                    "usage":{"prompt_tokens":1000,"cached_tokens":300,"completion_tokens":200,
+                             "reasoning_tokens":50,"total_tokens":1200},
+                    "client":{"e2e_ms":1500.0}
+                }
+            }]});
+            fields["stores"] = json!({"0":{"note.md":{"bytes":17,"text":"val=[REDACTED]"}}});
+            fields["vfs"] = json!({"raw.bin":{"bytes":2,"binary":true}});
+            fields["dumped"] = json!({"dir":"snap","files":["store/0/note.md"]});
+        }
+        InspectReport {
             info,
-            records: sample_records(),
+            cutoff: 2,
             timeline,
             usage,
-            base_usage,
-            files,
-            dumped,
+            diff_base: full.then_some((RunId::from_raw(1), base_usage)),
+            include_calls: full,
+            top: full.then_some(1),
+            fields: fields.as_object().unwrap().clone(),
         }
     }
 }

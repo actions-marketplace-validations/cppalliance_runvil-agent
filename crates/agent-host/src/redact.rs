@@ -237,6 +237,18 @@ fn scrub_header_scheme<'a>(
         while idx < bytes.len() && is_header_token_byte(bytes[idx]) {
             idx += 1;
         }
+        // A literal configuration reference in help names a variable.
+        // Actual configured values have already been scrubbed above.
+        if bytes.get(idx) == Some(&b'}')
+            && let Some(name) = text[token_start..idx].strip_prefix("${env:")
+            && !name.is_empty()
+            && name.bytes().all(is_ident_byte)
+            && !bytes.get(idx + 1).is_some_and(|&b| is_header_token_byte(b))
+        {
+            out.push_str(&text[token_start..=idx]);
+            cursor = idx + 1;
+            continue;
+        }
         if idx > token_start {
             out.push_str(REDACTED);
         }
@@ -310,6 +322,17 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn help_preserves_literal_header_references_but_not_expanded_values() {
+        let redactor = Redactor::default();
+        let reference = r#""Authorization":"Bearer ${env:NOTES_TOKEN}""#;
+        assert_eq!(redactor.redact_str(reference), reference);
+        assert_eq!(
+            redactor.redact_str("Bearer resolved-token"),
+            "Bearer [REDACTED]"
+        );
+    }
 
     #[test]
     fn redacts_exact_secrets_bearer_headers_and_api_key_prefixes() {

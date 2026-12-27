@@ -1,6 +1,7 @@
 //! End-to-end prompt verification, recording, replay, and execution driver.
 
 mod broker;
+mod help;
 mod journal;
 mod live;
 mod metadata;
@@ -22,7 +23,7 @@ use std::time::Duration;
 use runvil::harness::{RunId, RunRecorder};
 use runvil::plugin::{Pack, PackInfo, ToolContext};
 use runvil::vfs::{RealBackend, VfsRef};
-use runvil::{Harness, HelpScope, Host, Prompt, RunControl, RunReport, RunSetup};
+use runvil::{Harness, Host, Prompt, RunControl, RunReport, RunSetup};
 use runvil_journal::{
     BreakpointHit, Journal, JournalError, Launch, RecordObserver, Session, TokenTotals,
 };
@@ -477,7 +478,7 @@ impl Pack for CliDocPack {
 }
 
 /// Renders Markdown documentation for `topics` (defaulting an empty slice to
-/// [`HelpScope::Index`]) over the Plugins configured by `plugins`.
+/// [`runvil::HelpScope::Index`]) over the Plugins configured by `plugins`.
 ///
 /// # Errors
 /// Returns [`HostFailure`] if plugin discovery fails or any requested help
@@ -536,47 +537,8 @@ impl SharedRuntime {
                     )
                 })?
         };
-        let all = topics.iter().any(|t| t == "all");
-        let index = topics.is_empty() || topics.iter().any(|t| t == "index");
-        let scopes: Vec<_> = topics
-            .iter()
-            .filter(|t| !matches!(t.as_str(), "cli" | "workspaces"))
-            .map(|t| HelpScope::from(t.as_str()))
-            .collect();
-        let mut markdown = if scopes.is_empty() && !index {
-            String::new()
-        } else {
-            approved.set.help(&scopes).map_err(|error| {
-                let error = if error.code == ErrorCode::InvalidValue {
-                    with_fact(error, ErrorFact::Reason, "help_scope")
-                } else {
-                    error
-                };
-                HostFailure::new(
-                    HostError::Parse {
-                        error: Box::new(error),
-                        notes: Vec::new(),
-                        extra_facts: Vec::new(),
-                    },
-                    redactor,
-                    String::new(),
-                    true,
-                )
-            })?
-        };
-        if index {
-            markdown.push_str("\n- `runvil/cli` (documentation only) — use `cli` for commands and flags.\n- `workspaces` — create a directory of prompts and open, query, check, run or close it with MCP.\n");
-        }
-        if all || topics.iter().any(|t| t == "cli") {
-            markdown.push_str(if all { "\n### " } else { "\n# " });
-            markdown.push_str("`runvil/cli` (documentation only)\n\n");
-            markdown.push_str(include_str!("../../../docs/cli.md"));
-        }
-        if all || topics.iter().any(|t| t == "workspaces") {
-            markdown.push('\n');
-            markdown.push_str(include_str!("../../../docs/workspaces.md"));
-        }
-        Ok(markdown.split_inclusive('\n').map(pack_heading).collect())
+        help::render(&approved.set, topics)
+            .map_err(|error| parse_failure(error, redactor, String::new(), true))
     }
 
     /// Executes a request using this application and OS signal cancellation.
@@ -594,36 +556,6 @@ impl SharedRuntime {
         )
         .await
     }
-}
-
-/// CLI documentation exists only while rendering help. Older Harness versions
-/// also print scalar declarations, but prompt frontmatter requires a list.
-fn pack_heading(line: &str) -> std::borrow::Cow<'_, str> {
-    use std::borrow::Cow;
-
-    let Some((prefix, rest)) = line.split_once(" `") else {
-        return Cow::Borrowed(line);
-    };
-    if !matches!(prefix, "-" | "#" | "###") {
-        return Cow::Borrowed(line);
-    }
-    let Some((fqn, declaration)) = rest.split_once("` (`uses: ") else {
-        return Cow::Borrowed(line);
-    };
-    let Some((value, tail)) = declaration.split_once('`') else {
-        return Cow::Borrowed(line);
-    };
-    if fqn == CLI_DOC_PACK.fqn {
-        return Cow::Owned(format!("{prefix} `{fqn}` (documentation only{tail}"));
-    }
-    let Some((vendor, id)) = fqn.split_once('/') else {
-        return Cow::Borrowed(line);
-    };
-    if value != id {
-        return Cow::Borrowed(line);
-    }
-    let name = if vendor == "runvil" { id } else { fqn };
-    Cow::Owned(format!("{prefix} `{fqn}` (`uses: [{name}]`{tail}"))
 }
 
 /// Executes, checks, or replays a Runvil prompt according to `request`.

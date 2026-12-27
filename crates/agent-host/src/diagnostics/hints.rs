@@ -73,13 +73,15 @@ fn classify_special_reason(
         "help_scope" => Some((
             ExitKind::UsageOrCheck,
             String::from("cli.unknown_help_scope"),
-            String::from("List topics with `runvil doc` or call `runvil_doc` without arguments."),
+            String::from(
+                "List topics with `runvil doc` or `runvil_doc({})`. Try `quickstart`, `engine/language`, `jobs` or `replay`. Use `agent/replay` if a Pack owns the name.",
+            ),
         )),
         "workspace" => Some((
             ExitKind::UsageOrCheck,
             String::from("cli.workspace_invalid"),
             String::from(
-                "Check the workspace directory, runvil.toml, prompt names and file grants.",
+                "Check runvil.toml and file grants. Use `workspace` for a directory or `workspace_id` for an open snapshot, with a listed prompt name. See `workspaces`.",
             ),
         )),
         "include_dir" => Some((
@@ -170,7 +172,7 @@ fn classify_host_or_provider_reason(
             ExitKind::Provider,
             String::from("provider.config"),
             String::from(
-                "Use `--model <endpoint>/<model>` or `--role default=<endpoint>/<model>`. List available IDs with `runvil models`, or use `--offline` for model-free prompts.",
+                "Choose an ID with `runvil models` or `runvil_models({})`. Supply `--model <endpoint>/<model>` (`model` over MCP) or bind a role. For model-free prompts use `--offline` or `offline: true`.",
             ),
         )),
         "brave_auth" => Some((
@@ -223,7 +225,7 @@ fn classify_io_or_stage_reason(
             ExitKind::Runtime,
             String::from("host.init_failed"),
             String::from(
-                "Retry the command; if the failure persists, inspect the loaded plugins with `--plugins-dir` or `--plugin`.",
+                "Check the Plugins selected at startup and validate the prompt with `runvil_check` or `runvil FILE --check`.",
             ),
         )),
         "host_parse" => Some((
@@ -442,7 +444,7 @@ fn build_fix_hint(error: &Error, offline: bool, prompt_cmd: &str, missing_includ
             )
         }
         ErrorCode::LuaRuntime => String::from(
-            "Inspect the Lua code at the reported location and re-run with `--trace` to view the preceding Engine steps.",
+            "Check the Lua code at the reported location. Inspect the recording before repeating writes. For an edit, supply the replacement `prompt` and a cutoff before the changed section. See `replay`.",
         ),
         ErrorCode::Substitution => substitution_fix_hint(error),
         _ => build_runtime_fix_hint(error, offline),
@@ -494,14 +496,14 @@ fn build_runtime_fix_hint(error: &Error, offline: bool) -> String {
         ErrorCode::Unavailable => String::from(
             "Verify the configured endpoint and credentials with `runvil auth test <provider>`, or pass `--offline` for model-free prompts.",
         ),
-        ErrorCode::Transport => {
-            String::from("Check the provider's base URL and network connectivity, then retry.")
-        }
-        ErrorCode::RateLimited | ErrorCode::Overloaded | ErrorCode::ServerError => {
-            String::from("Wait briefly and retry the run, or switch models with `--model <NAME>`.")
-        }
+        ErrorCode::Transport => String::from(
+            "Check the provider's base URL and network connectivity. Inspect prior work before sending another request.",
+        ),
+        ErrorCode::RateLimited | ErrorCode::Overloaded | ErrorCode::ServerError => String::from(
+            "Check the recording and earlier writes first. Wait for the service to recover or select another model for new calls.",
+        ),
         ErrorCode::Timeout => String::from(
-            "Retry the run or increase `--timeout <SECONDS>` if the model needs more time.",
+            "Check the recording and any side effects. For a pending daemon job use `runvil_get_job` or `runvil daemon get-job`. See `jobs` for wait and execution limits.",
         ),
         ErrorCode::ContextOverflow | ErrorCode::ContextExhausted => String::from(
             "Reduce the prompt or input size, or select a model with a larger context window using `--model <NAME>`.",

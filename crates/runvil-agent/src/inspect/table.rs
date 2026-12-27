@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 
+use agent_host::InspectReport;
 use runvil_journal::{CallUsage, RunUsageReport, TokenTotals};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,7 +124,8 @@ pub(super) fn render_top_calls_table(calls: &[&CallUsage]) -> String {
     render_table(&headers, &rows)
 }
 
-pub(super) fn render_usage_diff_text(curr: &RunUsageReport, base: &RunUsageReport) -> String {
+pub(super) fn render_usage_diff_text(report: &InspectReport, base: &RunUsageReport) -> String {
+    let curr = &report.usage;
     let mut out = String::new();
     let cache_pp = curr.totals.cache_hit_pct() - base.totals.cache_hit_pct();
     let cache_line = if cache_pp.abs() < 0.05 {
@@ -151,7 +153,7 @@ pub(super) fn render_usage_diff_text(curr: &RunUsageReport, base: &RunUsageRepor
         "  calls:        {calls_d}\n  tools:        {tools_d}\n  uncached_in:  {uncached_d}\n  cached_in:    {cached_d}\n  cache_hit:    {cache_line}\n  out:          {out_d}\n  reasoning:    {reasoning_d}\n  model_time:   {time_d}",
     );
 
-    let pairs = super::align_section_pairs(&curr.sections, &base.sections);
+    let pairs = report.section_pairs();
     if !pairs.is_empty() {
         let headers = [
             ("SECTION", Align::Left),
@@ -171,7 +173,7 @@ pub(super) fn render_usage_diff_text(curr: &RunUsageReport, base: &RunUsageRepor
             let ctools = curr_sec.map_or(0, |s| s.tool_calls);
             let btools = base_sec.map_or(0, |s| s.tool_calls);
             rows.push(diff_row(
-                super::section_display_name(&raw_name),
+                super::section_display_name(raw_name),
                 delta_cells(cu, ctools, bu, btools),
             ));
         }
@@ -331,14 +333,5 @@ pub(super) fn fmt_ms_delta(curr_ms: f64, base_ms: f64) -> String {
         format!("{:+.1}s ({pct:+.1}%)", diff_ms / 1000.0)
     } else {
         format!("{:+.1}s", diff_ms / 1000.0)
-    }
-}
-
-pub(super) fn signed_delta(curr: u128, base: u128) -> i64 {
-    if curr >= base {
-        i64::try_from(curr - base).unwrap_or(i64::MAX)
-    } else {
-        let abs = base - curr;
-        i64::try_from(abs).map_or(i64::MIN, |val| -val)
     }
 }

@@ -13,20 +13,25 @@ agent-auth.workspace = true
 agent-host.workspace = true
 agent-service.workspace = true
 bytes.workspace = true
+futures-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+rmcp = { workspace = true, features = ["server", "transport-streamable-http-server", "transport-streamable-http-client-reqwest", "reqwest", "transport-io"] }
 runvil.workspace = true
 runvil-client.workspace = true
 runvil-journal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
+time = { workspace = true, features = ["formatting"] }
 tokio.workspace = true
+tokio-util.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

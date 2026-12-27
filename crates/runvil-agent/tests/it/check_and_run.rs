@@ -747,6 +747,34 @@ fn help_model_and_doc_subcommand_render_index_full_and_subsets() {
 }
 
 #[test]
+fn help_accepts_guessed_workflows_and_preserves_real_command_help() {
+    for (words, topic) in [
+        (&["greeting"][..], "quickstart"),
+        (&["pause"][..], "replay"),
+        (&["runvil_step"][..], "replay"),
+        (&["lost", "reply"][..], "jobs"),
+        (&["reconnect"][..], "jobs"),
+        (&["receipt"][..], "jobs"),
+        (&["mcp-tasks"][..], "mcp-server"),
+    ] {
+        let guess = bin().arg("help").args(words).output().unwrap();
+        let reference = bin().args(["doc", topic]).output().unwrap();
+        assert!(
+            guess.status.success() && reference.status.success(),
+            "{words:?}"
+        );
+        assert_eq!(guess.stdout, reference.stdout, "{words:?}");
+    }
+    let nested = bin().args(["help", "daemon", "replay"]).output().unwrap();
+    assert!(nested.status.success());
+    assert!(
+        String::from_utf8(nested.stdout)
+            .unwrap()
+            .contains("--until-record")
+    );
+}
+
+#[test]
 fn workspace_grants_apply_to_the_selected_project_and_never_the_prompt_directory() {
     let dir = TempDir::new().unwrap();
     let prompts = dir.path().join("prompts");

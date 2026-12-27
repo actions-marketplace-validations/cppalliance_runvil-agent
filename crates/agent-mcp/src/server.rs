@@ -1,11 +1,10 @@
-//! Localhost `127.0.0.1` `hyper` 1.x Streamable HTTP MCP server with
-//! `TCP_NODELAY`, DNS-rebinding guards,
-//! `daemon.json` publication, and active-job-safe idle shutdown.
+//! Loopback HTTP daemon. Both MCP paths share one `rmcp` service and job registry.
+
+mod sessions;
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,31 +14,31 @@ use agent_service::{
     DEFAULT_PORT, DaemonInfo, current_build_id, remove_daemon_file, run_dir, write_daemon_file,
 };
 use bytes::Bytes;
-use http::header::{ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN};
+use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt as _, Full, combinators::BoxBody};
-use hyper::body::{Frame, Incoming};
+use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use hyper_util::server::graceful::GracefulShutdown;
+use rmcp::model::ProtocolVersion;
+use rmcp::transport::common::http_header::{
+    EVENT_STREAM_MIME_TYPE, HEADER_MCP_PROTOCOL_VERSION, JSON_MIME_TYPE,
+};
+use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq as _;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
+use self::sessions::Sessions;
 use crate::error::McpError;
-use crate::jobs::{JobRegistry, ProgressFrame};
-use crate::protocol::{
-    LATEST_PROTOCOL_VERSION, RpcReply, SessionStore, dispatch_rpc, extract_progress_token,
-    is_streaming_tool_call, is_supported_protocol_version, jsonrpc_error, progress_notification,
-    serialize_json_safe,
-};
+use crate::jobs::JobRegistry;
+use crate::protocol::Handler;
 use crate::tools::ToolContext;
 
 const MAX_POST_BODY_BYTES: usize = 4 * 1024 * 1024;
-const SSE_CHANNEL_CAPACITY: usize = 16;
-const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const GRACEFUL_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
 const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -129,8 +128,8 @@ struct DaemonState {
     started_at: Instant,
     build_id: String,
     daemon_token: String,
-    sessions: Arc<SessionStore>,
-    tools: Arc<ToolContext>,
+    mcp: StreamableHttpService<Handler, Sessions>,
+    jobs: Arc<JobRegistry>,
     last_activity_secs: AtomicU64,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -166,7 +165,7 @@ pub async fn start_server(options: ServeOptions) -> Result<ServerHandle, McpErro
     let daemon_token = random_hex(24);
     let build_id = current_build_id();
 
-    let tools = Arc::new(ToolContext {
+    let tools = ToolContext {
         runtime: SharedRuntime::new()
             .with_run_credentials(options.no_keyring, options.credentials_dir.clone())
             .start(
@@ -179,13 +178,24 @@ pub async fn start_server(options: ServeOptions) -> Result<ServerHandle, McpErro
             )
             .await
             .map_err(|e| McpError::Config(e.message))?,
-        session: None,
-        origin: agent_host::Origin::File,
+        workspaces: Arc::default(),
         jobs: JobRegistry::new(),
         no_keyring: options.no_keyring,
         default_search_rps: options.search_rps,
         credentials_dir: options.credentials_dir,
-    });
+    };
+    let jobs = Arc::clone(&tools.jobs);
+    let config = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(true)
+        .with_stateless_protocol_metadata_required(true)
+        .with_json_response(true)
+        .with_sse_retry(None)
+        .with_max_request_body_bytes(MAX_POST_BODY_BYTES);
+    let mcp = StreamableHttpService::new(
+        move || Ok(Handler::new(tools.clone())),
+        Arc::new(Sessions::default()),
+        config,
+    );
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let state = Arc::new(DaemonState {
@@ -193,8 +203,8 @@ pub async fn start_server(options: ServeOptions) -> Result<ServerHandle, McpErro
         started_at: Instant::now(),
         build_id: build_id.clone(),
         daemon_token: daemon_token.clone(),
-        sessions: Arc::new(SessionStore::default()),
-        tools,
+        mcp,
+        jobs,
         last_activity_secs: AtomicU64::new(0),
         shutdown_tx: shutdown_tx.clone(),
     });
@@ -275,7 +285,7 @@ async fn run_accept_loop(
             }
             _ = idle_tick.tick() => {
                 if let Some(limit) = idle_timeout_secs
-                    && state.tools.jobs.active_count() == 0
+                    && state.jobs.active_count() == 0
                     && state.idle_secs() >= limit
                 {
                     break;
@@ -302,6 +312,7 @@ async fn run_accept_loop(
     }
 
     drop(listener);
+    state.mcp.config.cancellation_token.cancel();
     let _ = tokio::time::timeout(GRACEFUL_DRAIN_DEADLINE, graceful.shutdown()).await;
 
     if let Some(dir) = daemon_dir {
@@ -310,34 +321,44 @@ async fn run_accept_loop(
 }
 
 async fn handle_http(
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
     state: Arc<DaemonState>,
 ) -> Result<Response<RespBody>, Infallible> {
+    if !valid_loopback_host(req.headers(), state.port) || !valid_loopback_origin(req.headers()) {
+        return Ok(empty_response(StatusCode::FORBIDDEN));
+    }
     state.touch();
 
-    if !valid_loopback_host(req.headers(), state.port) {
-        return Ok(empty_response(StatusCode::FORBIDDEN));
-    }
-    if !valid_loopback_origin(req.headers()) {
-        return Ok(empty_response(StatusCode::FORBIDDEN));
-    }
-
-    let method = req.method().clone();
-    let path = req.uri().path().to_owned();
-
-    match (method, path.as_str()) {
-        (Method::GET, "/health") => Ok(handle_health(&state)),
-        (Method::GET, "/mcp" | "/mcp/") => {
-            // Spec-compliant empty-body 405 (never emit a JSON-RPC body on 405).
-            let mut resp = empty_response(StatusCode::METHOD_NOT_ALLOWED);
-            resp.headers_mut()
-                .insert(ALLOW, HeaderValue::from_static("POST, DELETE"));
-            Ok(resp)
+    match (req.method(), req.uri().path()) {
+        (&Method::GET, "/health") => Ok(handle_health(&state)),
+        (_, "/mcp" | "/mcp/") => {
+            if req.method() == Method::POST {
+                accept_legacy_sse(req.headers_mut());
+            }
+            Ok(state.mcp.handle(req).await)
         }
-        (Method::DELETE, "/mcp" | "/mcp/") => Ok(handle_mcp_delete(req.headers(), &state)),
-        (Method::POST, "/mcp" | "/mcp/") => Ok(handle_mcp_post(req, &state).await),
-        (Method::POST, "/internal/shutdown") => Ok(handle_internal_shutdown(req.headers(), &state)),
+        (&Method::POST, "/internal/shutdown") => {
+            Ok(handle_internal_shutdown(req.headers(), &state))
+        }
         _ => Ok(empty_response(StatusCode::NOT_FOUND)),
+    }
+}
+
+// Some legacy proxies advertise only SSE. The SDK requires both media types
+// on POST, but always returns SSE for session requests. Leave current clients
+// and explicit quality/exclusion lists to the SDK's normal checks.
+fn accept_legacy_sse(headers: &mut HeaderMap) {
+    if headers.get_all(ACCEPT).iter().count() == 1
+        && headers
+            .get(ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(EVENT_STREAM_MIME_TYPE))
+        && headers.get(HEADER_MCP_PROTOCOL_VERSION).is_none_or(|v| {
+            v.to_str()
+                .is_ok_and(|version| version < ProtocolVersion::NO_INITIALIZE.as_str())
+        })
+    {
+        headers.append(ACCEPT, HeaderValue::from_static(JSON_MIME_TYPE));
     }
 }
 
@@ -348,211 +369,12 @@ fn handle_health(state: &DaemonState) -> Response<RespBody> {
         "built_at": agent_host::BUILT_AT,
         "build_id": state.build_id,
         "pid": std::process::id(),
-        "active_jobs": state.tools.jobs.active_count(),
-        "completed_jobs": state.tools.jobs.completed_count(),
+        "active_jobs": state.jobs.active_count(),
+        "completed_jobs": state.jobs.completed_count(),
         "uptime_secs": state.started_at.elapsed().as_secs(),
-        "protocol_version": LATEST_PROTOCOL_VERSION,
+        "protocol_version": ProtocolVersion::LATEST,
     });
-    json_response(StatusCode::OK, &payload, None)
-}
-
-fn handle_mcp_delete(headers: &HeaderMap, state: &DaemonState) -> Response<RespBody> {
-    // Disconnecting a session tears down only session metadata; running
-    // background jobs stay alive inside `JobRegistry`.
-    if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok())
-        && !state.sessions.remove(sid)
-    {
-        return empty_response(StatusCode::NOT_FOUND);
-    }
-    empty_response(StatusCode::NO_CONTENT)
-}
-
-async fn handle_mcp_post(req: Request<Incoming>, state: &Arc<DaemonState>) -> Response<RespBody> {
-    if !valid_json_content_type(req.headers()) {
-        return json_response(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            &json!({ "error": "expected Content-Type: application/json" }),
-            None,
-        );
-    }
-
-    if let Some(proto_hdr) = req
-        .headers()
-        .get("mcp-protocol-version")
-        .and_then(|v| v.to_str().ok())
-        && !is_supported_protocol_version(proto_hdr)
-    {
-        return json_response(
-            StatusCode::BAD_REQUEST,
-            &json!({ "error": format!("unsupported MCP-Protocol-Version `{proto_hdr}`") }),
-            None,
-        );
-    }
-
-    let (wants_json, wants_sse) = parse_accept_headers(req.headers());
-    if !wants_json && !wants_sse {
-        return empty_response(StatusCode::NOT_ACCEPTABLE);
-    }
-
-    let session_id_hdr = req
-        .headers()
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
-    let session = session_id_hdr
-        .as_deref()
-        .and_then(|sid| state.sessions.get(sid));
-    let tools = Arc::new(ToolContext {
-        session: session.clone(),
-        ..(*state.tools).clone()
-    });
-    let session_version = session.map_or_else(
-        || {
-            req.headers()
-                .get("mcp-protocol-version")
-                .and_then(|v| v.to_str().ok())
-                .filter(|v| is_supported_protocol_version(v))
-                .unwrap_or("2025-03-26")
-                .to_owned()
-        },
-        |rec| rec.protocol_version,
-    );
-
-    let body_bytes = match read_bounded_body(req.into_body(), MAX_POST_BODY_BYTES).await {
-        Ok(b) => b,
-        Err(status) => return empty_response(status),
-    };
-
-    let parsed: Value = match serde_json::from_slice(&body_bytes) {
-        Ok(v) => v,
-        Err(err) => {
-            return json_response(
-                StatusCode::BAD_REQUEST,
-                &jsonrpc_error(Value::Null, -32700, &format!("invalid JSON: {err}")),
-                None,
-            );
-        }
-    };
-
-    // Upgrade to SSE streaming ONLY when the client accepts `text/event-stream`,
-    // supplied `_meta.progressToken`, and invoked a long-waiting tool.
-    let progress_token = extract_progress_token(&parsed);
-    if wants_sse
-        && let Some(token) = progress_token
-        && is_streaming_tool_call(&parsed)
-    {
-        return build_sse_tool_response(parsed, session_version, token, Arc::clone(state), tools);
-    }
-
-    match dispatch_rpc(&parsed, &session_version, &state.sessions, &tools, None).await {
-        RpcReply::Accepted => empty_response(StatusCode::ACCEPTED),
-        RpcReply::Response {
-            body,
-            new_session_id,
-        } => {
-            if !wants_json && wants_sse {
-                // Client (e.g. Anthropic remote proxy) sent `Accept: text/event-stream` only.
-                single_event_sse_response(&body, new_session_id.as_deref())
-            } else {
-                json_response(StatusCode::OK, &body, new_session_id.as_deref())
-            }
-        }
-    }
-}
-
-fn build_sse_tool_response(
-    parsed: Value,
-    session_version: String,
-    token: Value,
-    state: Arc<DaemonState>,
-    tools: Arc<ToolContext>,
-) -> Response<RespBody> {
-    let (out_tx, out_rx) = mpsc::channel::<Bytes>(SSE_CHANNEL_CAPACITY);
-
-    tokio::spawn(async move {
-        let (prog_tx, mut prog_rx) = mpsc::channel::<ProgressFrame>(SSE_CHANNEL_CAPACITY);
-        let sessions = Arc::clone(&state.sessions);
-
-        let rpc_fut = async move {
-            let reply =
-                dispatch_rpc(&parsed, &session_version, &sessions, &tools, Some(&prog_tx)).await;
-            drop(prog_tx);
-            reply
-        };
-        tokio::pin!(rpc_fut);
-
-        let mut keepalive = tokio::time::interval(SSE_KEEPALIVE_INTERVAL);
-        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Consume the immediate first tick so keepalive fires after 15s.
-        keepalive.tick().await;
-
-        let final_reply = loop {
-            tokio::select! {
-                biased;
-                reply = &mut rpc_fut => break reply,
-                Some(frame) = prog_rx.recv() => {
-                    let note = progress_notification(&token, &frame);
-                    let chunk = format_sse_data(&note);
-                    if out_tx.send(Bytes::from(chunk)).await.is_err() {
-                        return;
-                    }
-                }
-                _ = keepalive.tick() => {
-                    // Standalone comment block strictly between complete events.
-                    if out_tx.send(Bytes::from_static(b": keepalive\n\n")).await.is_err() {
-                        return;
-                    }
-                }
-            }
-        };
-
-        // Drain any remaining progress updates BEFORE emitting final response
-        // so clients never see a progress frame after the JSON-RPC reply.
-        while let Ok(frame) = prog_rx.try_recv() {
-            let note = progress_notification(&token, &frame);
-            if out_tx
-                .send(Bytes::from(format_sse_data(&note)))
-                .await
-                .is_err()
-            {
-                return;
-            }
-        }
-
-        if let RpcReply::Response { body, .. } = final_reply {
-            let _ = out_tx.send(Bytes::from(format_sse_data(&body))).await;
-        }
-    });
-
-    let body = ReceiverFrameStream { rx: out_rx }.boxed();
-    let mut resp = Response::new(body);
-    *resp.status_mut() = StatusCode::OK;
-    let hdrs = resp.headers_mut();
-    hdrs.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
-    hdrs.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    hdrs.insert("x-accel-buffering", HeaderValue::from_static("no"));
-    resp
-}
-
-fn single_event_sse_response(body: &Value, session_id: Option<&str>) -> Response<RespBody> {
-    let payload = format_sse_data(body);
-    let mut resp = Response::new(Full::new(Bytes::from(payload)).boxed());
-    *resp.status_mut() = StatusCode::OK;
-    let hdrs = resp.headers_mut();
-    hdrs.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
-    hdrs.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    hdrs.insert("x-accel-buffering", HeaderValue::from_static("no"));
-    if let Some(sid) = session_id
-        && let Ok(val) = HeaderValue::from_str(sid)
-    {
-        hdrs.insert("mcp-session-id", val);
-    }
-    resp
-}
-
-fn format_sse_data(value: &Value) -> String {
-    let json_line = serialize_json_safe(value);
-    format!("event: message\ndata: {json_line}\n\n")
+    json_response(&payload)
 }
 
 fn handle_internal_shutdown(headers: &HeaderMap, state: &DaemonState) -> Response<RespBody> {
@@ -560,21 +382,7 @@ fn handle_internal_shutdown(headers: &HeaderMap, state: &DaemonState) -> Respons
         return empty_response(StatusCode::UNAUTHORIZED);
     }
     let _ = state.shutdown_tx.send(true);
-    json_response(StatusCode::OK, &json!({ "status": "shutting_down" }), None)
-}
-
-async fn read_bounded_body(mut body: Incoming, max_bytes: usize) -> Result<Vec<u8>, StatusCode> {
-    let mut out = Vec::new();
-    while let Some(next) = body.frame().await {
-        let frame = next.map_err(|_| StatusCode::BAD_REQUEST)?;
-        if let Ok(data) = frame.into_data() {
-            if out.len().saturating_add(data.len()) > max_bytes {
-                return Err(StatusCode::PAYLOAD_TOO_LARGE);
-            }
-            out.extend_from_slice(&data);
-        }
-    }
-    Ok(out)
+    json_response(&json!({ "status": "shutting_down" }))
 }
 
 fn valid_bearer(headers: &HeaderMap, expected: &str) -> bool {
@@ -595,102 +403,51 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn valid_loopback_host(headers: &HeaderMap, port: u16) -> bool {
-    let Some(raw) = headers.get(HOST).and_then(|v| v.to_str().ok()) else {
+    let mut hosts = headers.get_all(HOST).iter();
+    let Some(raw) = hosts.next().and_then(|v| v.to_str().ok()) else {
         return false;
     };
-    let lower = raw.trim().to_ascii_lowercase();
-    let expected_ip = format!("127.0.0.1:{port}");
-    let expected_local = format!("localhost:{port}");
-    let expected_v6 = format!("[::1]:{port}");
-    lower == expected_ip
-        || lower == expected_local
-        || lower == expected_v6
-        || lower == "127.0.0.1"
-        || lower == "localhost"
-        || lower == "[::1]"
+    hosts.next().is_none() && loopback_authority(raw.trim(), Some(port))
 }
 
 fn valid_loopback_origin(headers: &HeaderMap) -> bool {
-    let Some(raw) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) else {
+    let mut origins = headers.get_all(ORIGIN).iter();
+    let Some(origin) = origins.next() else {
         return true;
     };
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower == "null" {
-        return false;
-    }
-    let after_scheme = lower
-        .strip_prefix("http://")
-        .or_else(|| lower.strip_prefix("https://"));
-    let Some(rest) = after_scheme else {
+    let Some((scheme, authority)) = origin
+        .to_str()
+        .ok()
+        .and_then(|s| s.trim().split_once("://"))
+    else {
         return false;
     };
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = if let Some(v6) = authority.strip_prefix('[') {
-        v6.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
+    origins.next().is_none()
+        && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && loopback_authority(authority.strip_suffix('/').unwrap_or(authority), None)
+}
+
+fn loopback_authority(raw: &str, expected_port: Option<u16>) -> bool {
+    let Ok(authority) = raw.parse::<http::uri::Authority>() else {
+        return false;
     };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    let host = authority.host();
+    if !matches!(host, "127.0.0.1" | "[::1]") && !host.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    raw == host
+        || raw
+            .strip_prefix(host)
+            .and_then(|suffix| suffix.strip_prefix(':'))
+            .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|digits| digits.parse::<u16>().ok())
+            .is_some_and(|port| expected_port.is_none_or(|expected| expected == port))
 }
 
-fn valid_json_content_type(headers: &HeaderMap) -> bool {
-    let Some(raw) = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
-        return true;
-    };
-    let essence = raw.split(';').next().unwrap_or("").trim();
-    essence.eq_ignore_ascii_case("application/json")
-}
-
-/// Parses all `Accept` header lines case-insensitively, honoring `q=0`.
-/// Returns `(accepts_json, accepts_sse)`. Missing `Accept` allows JSON.
-fn parse_accept_headers(headers: &HeaderMap) -> (bool, bool) {
-    let mut saw_any = false;
-    let mut wants_json = false;
-    let mut wants_sse = false;
-    for val in headers.get_all(http::header::ACCEPT) {
-        let Ok(text) = val.to_str() else {
-            continue;
-        };
-        saw_any = true;
-        for part in text.split(',') {
-            let mut segments = part.split(';');
-            let media = segments.next().unwrap_or("").trim().to_ascii_lowercase();
-            let zero_q = segments.any(|param| {
-                let p = param.trim().to_ascii_lowercase();
-                p == "q=0" || p == "q=0.0" || p == "q=0.00" || p == "q=0.000"
-            });
-            if zero_q {
-                continue;
-            }
-            match media.as_str() {
-                "application/json" | "application/*" => wants_json = true,
-                "text/event-stream" => wants_sse = true,
-                "*/*" => {
-                    wants_json = true;
-                    wants_sse = true;
-                }
-                _ => {}
-            }
-        }
-    }
-    if !saw_any {
-        return (true, false);
-    }
-    (wants_json, wants_sse)
-}
-
-fn json_response(status: StatusCode, body: &Value, session_id: Option<&str>) -> Response<RespBody> {
-    let encoded = serialize_json_safe(body);
-    let mut resp = Response::new(Full::new(Bytes::from(encoded)).boxed());
-    *resp.status_mut() = status;
-    let hdrs = resp.headers_mut();
-    // Lowercase media type (Zed checks starts_with case-sensitively).
-    hdrs.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    if let Some(sid) = session_id
-        && let Ok(val) = HeaderValue::from_str(sid)
-    {
-        hdrs.insert("mcp-session-id", val);
-    }
+fn json_response(body: &Value) -> Response<RespBody> {
+    let mut resp = Response::new(Full::new(Bytes::from(body.to_string())).boxed());
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(JSON_MIME_TYPE));
     resp
 }
 
@@ -717,26 +474,54 @@ fn unix_timestamp_string() -> String {
     format!("{secs}")
 }
 
-/// Minimal [`hyper::body::Body`] over a bounded `mpsc::Receiver<Bytes>` for
-/// zero-buffering SSE chunks.
-struct ReceiverFrameStream {
-    rx: mpsc::Receiver<Bytes>,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl hyper::body::Body for ReceiverFrameStream {
-    type Data = Bytes;
-    type Error = Infallible;
+    #[test]
+    fn proxy_exception_only_accepts_plain_legacy_sse() {
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static(EVENT_STREAM_MIME_TYPE));
+        headers.insert(
+            "mcp-protocol-version",
+            HeaderValue::from_static("2026-07-28"),
+        );
+        accept_legacy_sse(&mut headers);
+        assert_eq!(headers.get_all(ACCEPT).iter().count(), 1);
 
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        match self.rx.poll_recv(cx) {
-            std::task::Poll::Ready(Some(chunk)) => {
-                std::task::Poll::Ready(Some(Ok(Frame::data(chunk))))
-            }
-            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
-            std::task::Poll::Pending => std::task::Poll::Pending,
+        headers.remove("mcp-protocol-version");
+        accept_legacy_sse(&mut headers);
+        assert!(
+            headers
+                .get_all(ACCEPT)
+                .iter()
+                .any(|value| value == JSON_MIME_TYPE)
+        );
+
+        headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream;q=0"));
+        accept_legacy_sse(&mut headers);
+        assert_eq!(headers.get_all(ACCEPT).iter().count(), 1);
+    }
+
+    #[test]
+    fn loopback_guards_check_the_whole_authority() {
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("localhost:8190"));
+        headers.insert(ORIGIN, HeaderValue::from_static("https://[::1]:3000"));
+        assert!(valid_loopback_host(&headers, 8190));
+        assert!(!valid_loopback_host(&headers, 8191));
+        assert!(valid_loopback_origin(&headers));
+
+        headers.append(ORIGIN, HeaderValue::from_static("https://example.org"));
+        assert!(!valid_loopback_origin(&headers));
+        for origin in [
+            "null",
+            "https://localhost:80@example.org",
+            "http://[::1].example.org",
+            "http://[::1].example.org:8190",
+        ] {
+            headers.insert(ORIGIN, HeaderValue::from_static(origin));
+            assert!(!valid_loopback_origin(&headers));
         }
     }
 }

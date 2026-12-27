@@ -9,6 +9,7 @@
 //!   its [`runvil_types::Error`] and model-facing `Error::prose` text.
 
 mod args;
+mod catalog;
 mod diagnostics;
 mod discovery;
 mod inspect;
@@ -22,12 +23,22 @@ mod trace;
 mod version;
 
 pub use crate::args::InputSource;
+pub use crate::catalog::Operation;
+pub use crate::catalog::OperationOption;
+pub use crate::catalog::OptionKind;
+pub use crate::catalog::normalize_roles;
+pub use crate::catalog::operation;
+pub use crate::catalog::operations;
 pub use crate::diagnostics::Diagnostic;
 pub use crate::diagnostics::ExitKind;
 pub use crate::diagnostics::SourceSpan;
 pub use crate::inspect::InspectKind;
 pub use crate::inspect::InspectQuery;
+pub use crate::inspect::InspectReport;
+pub use crate::inspect::export_recording;
+pub use crate::inspect::inspect_recording;
 pub use crate::inspect::inspect_run_json;
+pub use crate::inspect::list_runs;
 pub use crate::inspect::list_runs_json;
 pub use crate::plugins::PluginOptions;
 pub use crate::progress::ProgressSnapshot;

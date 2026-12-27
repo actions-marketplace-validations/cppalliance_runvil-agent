@@ -1,6 +1,9 @@
 //! Command-line flag parsing and boundary conversion into `agent-host` and
 //! `inspect` requests.
 
+mod daemon;
+
+use std::collections::BTreeMap;
 use std::fmt;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
@@ -9,17 +12,21 @@ use agent_host::{
     InputSource, JournalOptions, ModelOptions, PluginOptions, ReplaySpec, RunRequest, TraceTarget,
 };
 use clap::error::ErrorKind;
-use clap::{Args, Command, CommandFactory, Parser, Subcommand};
+use clap::{Args, Command, CommandFactory, FromArgMatches, Parser, Subcommand};
 use runvil::harness::RunId;
 use runvil_client::RateLimit;
 use runvil_journal::{ForkPoint, StopCondition};
+use serde_json::{Map, Value};
 
 use crate::diagnostics::ErrorFormat;
+
+pub(crate) use daemon::DaemonArgs;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum ParseOutcome {
     Help(String),
     HelpModel,
+    Daemon(Box<DaemonArgs>),
     Doc(Box<DocArgs>),
     Auth(Box<AuthArgs>),
     Models(Box<ModelsArgs>),
@@ -552,7 +559,7 @@ pub(crate) struct CommonRunArgs {
     pub(crate) brave_key: Option<String>,
     pub(crate) search_rps: Option<f64>,
     pub(crate) model: Option<String>,
-    pub(crate) roles: Vec<(String, String)>,
+    pub(crate) roles: BTreeMap<String, String>,
     pub(crate) timeout: Option<NonZeroU64>,
     pub(crate) journal: Option<PathBuf>,
     pub(crate) stop: Option<StopCondition>,
@@ -569,10 +576,6 @@ impl CommonRunArgs {
     ) -> (RunRequest, bool, ErrorFormat) {
         let error_format = self.error_format;
         let no_keyring = self.no_keyring;
-        let mut role_models = std::collections::BTreeMap::new();
-        for (role, target) in self.roles {
-            role_models.insert(role, target);
-        }
         let req = RunRequest {
             origin: self
                 .workspace
@@ -595,7 +598,7 @@ impl CommonRunArgs {
             model: ModelOptions {
                 offline: self.offline,
                 model: self.model,
-                role_models,
+                role_models: self.roles,
                 stored_role_models: std::collections::BTreeMap::new(),
                 brave_key: self.brave_key,
                 stored_brave_url: None,
@@ -713,8 +716,11 @@ pub(crate) struct InspectArgs {
 
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 #[command(
-    group(clap::ArgGroup::new("window").args(["rounds", "details"]).multiple(true)),
-    group(clap::ArgGroup::new("payload").args(["manifest", "sources", "source", "rounds", "details"]).multiple(true))
+    group(clap::ArgGroup::new("window").args(["events", "effects", "rounds", "details"]).multiple(true)),
+    group(clap::ArgGroup::new("payload").args([
+        "manifest", "sources", "source", "events", "effects", "rounds", "details",
+        "store", "vfs", "read_store", "read_vfs"
+    ]).multiple(true))
 )]
 #[expect(
     clippy::struct_excessive_bools,
@@ -748,16 +754,32 @@ pub(crate) struct InspectArchiveArgs {
     pub(crate) details: bool,
     #[arg(
         long,
+        value_name = "PATH",
+        value_parser = parse_non_empty_string,
+        conflicts_with = "store",
+        help = "Read one store file by path or chain:path"
+    )]
+    pub(crate) read_store: Option<String>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        value_parser = parse_non_empty_string,
+        conflicts_with = "vfs",
+        help = "Read one VFS file by path"
+    )]
+    pub(crate) read_vfs: Option<String>,
+    #[arg(
+        long,
         value_name = "SEQ",
         requires = "window",
-        help = "Start rounds or details at this record (inclusive)"
+        help = "Start events, effects, rounds or details at this record (inclusive)"
     )]
     pub(crate) from_seq: Option<usize>,
     #[arg(
         long,
         value_name = "N",
         requires = "window",
-        help = "Maximum rounds or details per view (default 50, max 200)"
+        help = "Maximum matching records per view (default 50, max 200)"
     )]
     pub(crate) limit: Option<NonZeroUsize>,
     #[arg(
@@ -765,14 +787,14 @@ pub(crate) struct InspectArchiveArgs {
         value_name = "N",
         requires = "window",
         conflicts_with_all = ["from_seq", "limit"],
-        help = "Show the last N matching rounds or details (max 200)"
+        help = "Show the last N matching records per view (max 200)"
     )]
     pub(crate) tail: Option<NonZeroUsize>,
     #[arg(
         long,
         value_name = "N",
         requires = "payload",
-        help = "Preview limit per source, manifest or round field, or detail payload (default 32768 bytes)"
+        help = "Preview bytes per file, source, manifest or round field, or record payload (default 32768)"
     )]
     pub(crate) max_bytes: Option<NonZeroUsize>,
     #[arg(
@@ -827,7 +849,11 @@ enum CliValueError {
 
 #[must_use]
 pub(crate) fn usage() -> String {
-    RawCli::command().render_help().to_string()
+    command().render_help().to_string()
+}
+
+fn command() -> Command {
+    RawCli::command().subcommand(daemon::command())
 }
 
 pub(crate) fn parse<I, S>(arguments: I) -> Result<ParseOutcome, CliError>
@@ -839,10 +865,10 @@ where
     if raw_args.len() == 1 && raw_args[0] == "--help-model" {
         return Ok(ParseOutcome::HelpModel);
     }
-    let (argv, hint_format) = prepare_argv(raw_args);
-
-    let parsed = match RawCli::try_parse_from(argv) {
-        Ok(cli) => cli,
+    let cmd = command();
+    let (argv, hint_format) = prepare_argv(&cmd, raw_args);
+    let mut matches = match cmd.try_get_matches_from(argv) {
+        Ok(matches) => matches,
         Err(error)
             if matches!(
                 error.kind(),
@@ -854,40 +880,50 @@ where
         Err(error) => return Err(map_clap_error(&error, hint_format)),
     };
 
+    if let Some(daemon) = matches.subcommand_matches("daemon") {
+        return daemon::parse(daemon).map(|args| ParseOutcome::Daemon(Box::new(args)));
+    }
+    let parsed = RawCli::from_arg_matches_mut(&mut matches)
+        .map_err(|error| map_clap_error(&error, hint_format))?;
     finish_parse(parsed.command)
 }
 
-fn prepare_argv(raw_args: Vec<String>) -> (Vec<String>, ErrorFormat) {
-    let sub_name = match raw_args.first().map(String::as_str) {
-        Some("-h" | "--help" | "help" | "-V" | "--version") => None,
-        Some(
-            sub @ ("run" | "replay" | "step" | "continue" | "runs" | "inspect" | "doc" | "auth"
-            | "login" | "models" | "serve" | "mcp" | "service"),
-        ) => Some((sub, 1)),
-        _ => Some(("run", 0)),
-    };
-
-    let cmd = RawCli::command();
-    let Some((name, offset)) = sub_name else {
-        let mut argv = Vec::with_capacity(raw_args.len() + 1);
-        argv.push(String::from("runvil"));
-        argv.extend(raw_args);
-        return (argv, ErrorFormat::Text);
-    };
-
-    let sub_slice = &raw_args[offset..];
-    let Some(sub_cmd) = cmd.find_subcommand(name) else {
-        let mut argv = Vec::with_capacity(raw_args.len() + 1);
-        argv.push(String::from("runvil"));
-        argv.extend(raw_args);
-        return (argv, ErrorFormat::Text);
-    };
-
-    let hint_format = detect_error_format(sub_cmd, sub_slice);
-    let mut argv = Vec::with_capacity(sub_slice.len() + 2);
+fn prepare_argv(cmd: &Command, raw_args: Vec<String>) -> (Vec<String>, ErrorFormat) {
+    let mut argv = Vec::with_capacity(raw_args.len() + 2);
     argv.push(String::from("runvil"));
-    argv.push(String::from(name));
-    if matches!(name, "run" | "replay" | "step" | "continue") {
+    let first = raw_args.first().map(String::as_str);
+    // Retain Clap's help for real command paths, including nested commands.
+    // A reader who guessed a workflow instead gets the shared topic lookup.
+    if let [help, topic, ..] = raw_args.as_slice()
+        && help == "help"
+        && !topic.starts_with('-')
+        && cmd.find_subcommand(topic).is_none()
+    {
+        argv.extend(["doc".into(), "--".into(), raw_args[1..].join(" ")]);
+        return (argv, ErrorFormat::Text);
+    }
+    if matches!(first, Some("-h" | "--help" | "help" | "-V" | "--version")) {
+        argv.extend(raw_args);
+        return (argv, ErrorFormat::Text);
+    }
+    let explicit = first.and_then(|name| cmd.find_subcommand(name));
+    let offset = usize::from(explicit.is_some());
+    let Some(sub_cmd) = explicit.or_else(|| cmd.find_subcommand("run")) else {
+        unreachable!("the default run command is always registered");
+    };
+    let sub_slice = &raw_args[offset..];
+    let hint_format = if let Some((verb, args)) = sub_slice.split_first()
+        && let Some(leaf) = sub_cmd.find_subcommand(verb)
+    {
+        detect_error_format(leaf, args)
+    } else {
+        detect_error_format(sub_cmd, sub_slice)
+    };
+    argv.push(sub_cmd.get_name().to_owned());
+    if sub_cmd
+        .get_arguments()
+        .any(|arg| arg.get_long() == Some("trace"))
+    {
         argv.extend(normalize_trace_args(sub_cmd, sub_slice));
     } else {
         argv.extend(raw_args.into_iter().skip(offset));
@@ -898,7 +934,7 @@ fn prepare_argv(raw_args: Vec<String>) -> (Vec<String>, ErrorFormat) {
 fn finish_parse(command: RawCommand) -> Result<ParseOutcome, CliError> {
     match command {
         RawCommand::Run(raw) => {
-            let common = raw.common.into_common();
+            let common = raw.common.into_common(false)?;
             let Some(prompt) = raw.prompt.into_path() else {
                 return Err(CliError {
                     message: String::from("missing required prompt file"),
@@ -916,40 +952,10 @@ fn finish_parse(command: RawCommand) -> Result<ParseOutcome, CliError> {
                 error_format,
             })
         }
-        RawCommand::Replay(raw) | RawCommand::Continue(raw) => {
-            let spec = ReplaySpec {
-                parent_run_id: raw.run_id,
-                fork_point: raw.cutoff.into_fork_point(),
-            };
-            let (req, no_keyring, error_format) =
-                raw.common
-                    .into_common()
-                    .into_request(raw.prompt.into_path(), false, Some(spec));
-            Ok(ParseOutcome::Run {
-                request: Box::new(req),
-                no_keyring,
-                error_format,
-            })
-        }
-        RawCommand::Step(raw) => {
-            let task_id = raw.replay.common.task_id.clone();
-            let mut common = raw.replay.common.into_common();
-            if raw.effect {
-                common.stop = Some(StopCondition::NextEffect { task_id });
-            } else if common.stop.is_none() {
-                common.stop = Some(StopCondition::NextSection { task_id });
-            }
-            let spec = ReplaySpec {
-                parent_run_id: raw.replay.run_id,
-                fork_point: raw.replay.cutoff.into_fork_point(),
-            };
-            let (req, no_keyring, error_format) =
-                common.into_request(raw.replay.prompt.into_path(), false, Some(spec));
-            Ok(ParseOutcome::Run {
-                request: Box::new(req),
-                no_keyring,
-                error_format,
-            })
+        RawCommand::Replay(raw) | RawCommand::Continue(raw) => finish_replay(*raw, false),
+        RawCommand::Step(mut raw) => {
+            raw.replay.common.stop.step_effect |= raw.effect;
+            finish_replay(raw.replay, true)
         }
         RawCommand::Runs(runs) => Ok(ParseOutcome::Runs(runs)),
         RawCommand::Inspect(inspect) => Ok(ParseOutcome::Inspect(inspect)),
@@ -982,6 +988,22 @@ fn finish_parse(command: RawCommand) -> Result<ParseOutcome, CliError> {
             })))
         }
     }
+}
+
+fn finish_replay(raw: RawReplayArgs, step: bool) -> Result<ParseOutcome, CliError> {
+    let spec = ReplaySpec {
+        parent_run_id: raw.run_id,
+        fork_point: raw.cutoff.into_fork_point(),
+    };
+    let (request, no_keyring, error_format) =
+        raw.common
+            .into_common(step)?
+            .into_request(raw.prompt.into_path(), false, Some(spec));
+    Ok(ParseOutcome::Run {
+        request: Box::new(request),
+        no_keyring,
+        error_format,
+    })
 }
 
 #[derive(Parser)]
@@ -1177,7 +1199,7 @@ struct RawCommonRunArgs {
     no_default_plugins: bool,
     #[arg(
         long,
-        help = "Disable live inference and Brave search; allow recorded answers"
+        help = "Block live inference, Brave search and outbound MCP calls. File writes can still occur."
     )]
     offline: bool,
     #[arg(
@@ -1235,9 +1257,10 @@ struct RawCommonRunArgs {
     roles: Vec<(String, String)>,
     #[arg(
         long = "timeout",
+        visible_alias = "timeout-seconds",
         value_name = "SECONDS",
         value_parser = parse_positive_u64,
-        help = "Hard wall-clock timeout in seconds"
+        help = "Request cancellation after this many execution seconds. Cleanup can take longer."
     )]
     timeout: Option<NonZeroU64>,
     #[arg(
@@ -1274,9 +1297,18 @@ struct RawCommonRunArgs {
 }
 
 impl RawCommonRunArgs {
-    fn into_common(self) -> CommonRunArgs {
-        let stop = self.stop.into_condition(self.task_id);
-        CommonRunArgs {
+    fn into_common(self, step: bool) -> Result<CommonRunArgs, CliError> {
+        let invalid = |message| CliError {
+            message,
+            fix: String::from("See `runvil doc cli` for run and replay options."),
+            error_format: self.error_format,
+        };
+        let has_task = self.task_id.is_some();
+        let breakpoint = self.stop.into_condition(self.task_id, step);
+        if has_task && breakpoint.is_none() {
+            return Err(invalid("--task requires a breakpoint or step".into()));
+        }
+        Ok(CommonRunArgs {
             input: self.input.map(InputSource::Inline).or(self.input_file),
             output: self.output,
             include_dirs: self.include_dirs,
@@ -1293,13 +1325,13 @@ impl RawCommonRunArgs {
             brave_key: self.brave_key,
             search_rps: self.search_rps,
             model: self.model,
-            roles: self.roles,
+            roles: role_bindings(self.roles).map_err(invalid)?,
             timeout: self.timeout,
             journal: self.journal,
-            stop,
+            stop: breakpoint,
             dump_store: self.dump_store,
             error_format: self.error_format,
-        }
+        })
     }
 }
 
@@ -1321,6 +1353,12 @@ struct RawStopArgs {
     )]
     stop_after: Option<String>,
     #[arg(
+        long,
+        value_parser = step_choices(),
+        help = "Pause after one live section or effect answer"
+    )]
+    step: Option<String>,
+    #[arg(
         long = "step-section",
         help = "Pause after the first live section finishes"
     )]
@@ -1333,27 +1371,39 @@ struct RawStopArgs {
 }
 
 impl RawStopArgs {
-    fn into_condition(self, task_id: Option<String>) -> Option<StopCondition> {
+    fn into_condition(self, task_id: Option<String>, step: bool) -> Option<StopCondition> {
         if let Some(section) = self.stop_before {
             Some(StopCondition::BeforeSection { section, task_id })
         } else if let Some(section) = self.stop_after {
             Some(StopCondition::AfterSection { section, task_id })
-        } else if self.step_section {
-            Some(StopCondition::NextSection { task_id })
-        } else if self.step_effect {
+        } else if self.step_effect || self.step.as_deref() == Some("effect") {
             Some(StopCondition::NextEffect { task_id })
+        } else if self.step_section || self.step.is_some() || step {
+            Some(StopCondition::NextSection { task_id })
         } else {
             None
         }
     }
 }
 
+fn step_choices() -> clap::builder::PossibleValuesParser {
+    let Some(agent_host::OptionKind::Choice(choices)) = agent_host::operation("run")
+        .and_then(|op| op.option("step"))
+        .map(|option| option.kind)
+    else {
+        unreachable!("run declares the step choices");
+    };
+    clap::builder::PossibleValuesParser::new(choices.iter().copied())
+}
+
 #[derive(Args)]
+#[command(group(clap::ArgGroup::new("section_cutoff").args(["before", "after"])))]
 struct RawReplayCutoffArgs {
     #[command(flatten)]
     kind: RawCutoffKindArgs,
     #[arg(
         long = "until-task",
+        requires = "section_cutoff",
         value_name = "TASK_ID",
         value_parser = parse_non_empty_string,
         help = "Restrict --until-before / --until-after to one task id"
@@ -1362,6 +1412,7 @@ struct RawReplayCutoffArgs {
     #[arg(
         long,
         value_name = "N",
+        requires = "section_cutoff",
         default_value_t = NonZeroUsize::MIN,
         value_parser = parse_positive_usize,
         help = "1-based occurrence index for --until-before / --until-after (default: 1)"
@@ -1501,6 +1552,16 @@ fn parse_role_spec(raw: &str) -> Result<(String, String), CliValueError> {
         return Err(CliValueError::InvalidRoleSpec(raw.to_owned()));
     }
     Ok((role, model))
+}
+
+fn role_bindings(roles: Vec<(String, String)>) -> Result<BTreeMap<String, String>, String> {
+    let mut values = Map::new();
+    for (role, target) in roles {
+        if values.insert(role, Value::String(target)).is_some() {
+            return Err("Specify each role only once.".into());
+        }
+    }
+    agent_host::normalize_roles(&values)
 }
 
 fn map_clap_error(error: &clap::Error, error_format: ErrorFormat) -> CliError {
@@ -1934,6 +1995,59 @@ mod tests {
         );
         assert_eq!(step_req.model.brave_key.as_deref(), Some("BSA-step-key"));
         assert_eq!(step_req.model.search_rps, Some(0.5));
+    }
+
+    #[test]
+    fn step_and_continue_are_replay_shortcuts() {
+        assert_eq!(parse(["continue", "7"]), parse(["replay", "7"]));
+        assert_eq!(
+            parse(["step", "7", "--task", "0.1"]).unwrap(),
+            parse(["replay", "7", "--step", "section", "--task", "0.1"]).unwrap()
+        );
+        assert_eq!(
+            parse(["step", "7", "--effect", "--until-record", "0"]).unwrap(),
+            parse(["replay", "7", "--step", "effect", "--until-record", "0"]).unwrap()
+        );
+        assert_eq!(
+            parse(["p.md", "--step-effect", "--timeout", "3"]).unwrap(),
+            parse(["run", "p.md", "--step", "effect", "--timeout-seconds", "3"]).unwrap()
+        );
+        assert!(parse(["p.md", "--step", "unknown"]).is_err());
+        assert!(parse(["p.md", "--step", "effect", "--stop-after", "A"]).is_err());
+        assert!(parse(["step", "7", "--effect", "--step", "section"]).is_err());
+        assert!(parse(["replay", "7", "--task", "0"]).is_err());
+        assert!(parse(["replay", "7", "--occurrence", "2"]).is_err());
+        assert!(parse(["replay", "7", "--until-task", "0", "--until-record", "0"]).is_err());
+    }
+
+    #[test]
+    fn inspect_reads_and_windows_compose_with_existing_views() {
+        for flag in ["--events", "--effects"] {
+            let ParseOutcome::Inspect(args) = parse([
+                "inspect",
+                "1",
+                flag,
+                "--tail",
+                "3",
+                "--read-store",
+                "0:note.md",
+                "--read-vfs",
+                "/raw",
+                "--max-bytes",
+                "128",
+            ])
+            .unwrap() else {
+                panic!("expected Inspect");
+            };
+            assert_eq!(args.archive.tail, NonZeroUsize::new(3));
+            assert_eq!(args.archive.read_store.as_deref(), Some("0:note.md"));
+            assert_eq!(args.archive.read_vfs.as_deref(), Some("/raw"));
+            assert!(parse(["inspect", "1", flag, "--from-seq", "0", "--limit", "2"]).is_ok());
+        }
+        assert!(parse(["inspect", "1", "--read-store", "x", "--max-bytes", "32"]).is_ok());
+        assert!(parse(["inspect", "1", "--read-store", "x", "--store"]).is_err());
+        assert!(parse(["inspect", "1", "--vfs", "--read-vfs", "x"]).is_err());
+        assert!(parse(["inspect", "1", "--manifest", "--tail", "2"]).is_err());
     }
 
     #[test]
