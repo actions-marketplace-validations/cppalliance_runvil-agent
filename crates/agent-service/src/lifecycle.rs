@@ -107,7 +107,7 @@ pub async fn ensure_running(config: &ServiceConfig) -> Result<DaemonInfo, Servic
         remove_daemon_file(&dir, Some(info.pid))?;
     }
 
-    let mut child = spawn_detached_daemon(config)?;
+    let mut child = spawn_detached_daemon(config, &dir)?;
     wait_for_daemon_ready(&dir, config.effective_port(), &mut child).await
 }
 
@@ -267,15 +267,41 @@ async fn wait_for_daemon_exit(
     }
 }
 
-fn spawn_detached_daemon(config: &ServiceConfig) -> Result<Child, ServiceError> {
+const DAEMON_STARTUP_LOG: &str = "daemon-startup.log";
+const MAX_STARTUP_STDERR_BYTES: usize = 2048;
+
+fn read_startup_stderr(dir: &Path) -> Option<String> {
+    use std::io::Read as _;
+
+    let path = dir.join(DAEMON_STARTUP_LOG);
+    let mut file = std::fs::File::open(&path).ok()?;
+    let mut buf = vec![0_u8; MAX_STARTUP_STDERR_BYTES];
+    let n = file.read(&mut buf).ok()?;
+    let _ = std::fs::remove_file(&path);
+    buf.truncate(n);
+    let text = String::from_utf8_lossy(&buf).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+fn clear_startup_stderr(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(DAEMON_STARTUP_LOG));
+}
+
+fn spawn_detached_daemon(config: &ServiceConfig, dir: &Path) -> Result<Child, ServiceError> {
     let exe = config.resolve_exe_path()?;
     let args = build_daemon_spawn_args(config);
+    let stderr = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(dir.join(DAEMON_STARTUP_LOG))
+        .map_or_else(|_| Stdio::null(), Stdio::from);
 
     let mut cmd = Command::new(&exe);
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(stderr);
 
     if let Some(dir) = &config.run_dir {
         cmd.env(RUN_DIR_ENV, dir);
@@ -302,16 +328,20 @@ async fn wait_for_daemon_ready(
     let deadline = Instant::now() + STARTUP_WAIT_TIMEOUT;
     loop {
         if let Some((info, _health)) = read_live_daemon(dir).await? {
+            clear_startup_stderr(dir);
             return Ok(info);
         }
         if let Some(status) = child.try_wait().map_err(|err| {
             ServiceError::LaunchFailed(format!("failed to inspect spawned daemon status: {err}"))
         })? {
             if let Some((info, _health)) = read_live_daemon(dir).await? {
+                clear_startup_stderr(dir);
                 return Ok(info);
             }
+            let detail =
+                read_startup_stderr(dir).map_or_else(String::new, |msg| format!(": {msg}"));
             return Err(ServiceError::LaunchFailed(format!(
-                "daemon process exited before becoming healthy ({status})"
+                "daemon process exited before becoming healthy ({status}){detail}"
             )));
         }
         if Instant::now() >= deadline {
@@ -701,5 +731,21 @@ mod tests {
             assert_eq!(reused, info);
             server.await.expect("server join");
         }
+    }
+
+    #[test]
+    fn read_startup_stderr_truncates_and_removes_log() {
+        let dir = TempDir::new().expect("tempdir");
+        let log_path = dir.path().join(DAEMON_STARTUP_LOG);
+        let body = format!(
+            "error[mcp.config]: {}",
+            "x".repeat(MAX_STARTUP_STDERR_BYTES)
+        );
+        std::fs::write(&log_path, &body).expect("write log");
+
+        let text = read_startup_stderr(dir.path()).expect("startup stderr");
+        assert!(text.starts_with("error[mcp.config]: "));
+        assert_eq!(text.len(), MAX_STARTUP_STDERR_BYTES);
+        assert!(!log_path.exists());
     }
 }

@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Runvil Credentials</title>
+<link rel="icon" href="/favicon.ico" type="image/x-icon">
+<link rel="icon" href="/icon.png" type="image/png" sizes="64x64">
 <style>
 /* ==========================================================================
    Cursor Dark tokens & glass UI primitives (lifted from @workshop/look)
@@ -187,14 +189,11 @@ html, body {
 .brand-avatar {
   width: 32px;
   height: 32px;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--accent) 16%, var(--cursor-bg-tertiary));
-  border: 1px solid color-mix(in srgb, var(--accent) 36%, transparent);
-  color: var(--accent);
-  display: grid;
-  place-items: center;
-  font-weight: var(--font-weight-semibold);
-  font-size: var(--font-size-base);
+  border-radius: 8px;
+  background: #000;
+  border: 1px solid var(--cursor-stroke-secondary);
+  object-fit: cover;
+  display: block;
   flex-shrink: 0;
 }
 
@@ -1051,7 +1050,8 @@ html, body {
   margin-bottom: 8px;
 }
 .mcp-service-card {
-  padding: 12px 14px;
+  position: relative;
+  padding: 14px 16px;
   margin-top: var(--space-4);
   display: flex;
   flex-direction: column;
@@ -1062,7 +1062,33 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  padding-right: 40px;
   flex-wrap: wrap;
+}
+.mcp-copy-btn {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius);
+  color: var(--cursor-text-secondary);
+}
+.mcp-copy-btn:hover:not(:disabled) {
+  color: var(--cursor-text-primary);
+}
+.mcp-copy-btn.is-copied {
+  color: var(--cursor-green);
+  border-color: color-mix(in srgb, var(--cursor-green) 45%, transparent);
+}
+.mcp-copy-btn svg {
+  width: 15px;
+  height: 15px;
+  display: block;
 }
 .mcp-service-title-row {
   display: inline-flex;
@@ -1239,7 +1265,7 @@ html, body {
 <div class="shell">
   <aside class="sidebar">
     <div class="brand-row">
-      <div class="brand-avatar">R</div>
+      <img class="brand-avatar" src="/icon.png" alt="Runvil">
       <div class="brand-meta">
         <div class="brand-title">Runvil Credentials</div>
         <div class="brand-sub" id="storeLabel">Loading keystore...</div>

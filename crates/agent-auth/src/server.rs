@@ -32,11 +32,13 @@ use crate::{
 const UI_HTML: &str = include_str!("ui.html");
 const MCP_JS: &str = include_str!("mcp.js");
 const REGISTRY_JS: &str = include_str!("registry.js");
+const FAVICON_ICO: &[u8] = include_bytes!("../assets/favicon.ico");
+const ICON_PNG: &[u8] = include_bytes!("../assets/icon-64.png");
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 32 * 1024;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(15);
-const CSP_HEADER: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'";
+const CSP_HEADER: &str = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'";
 
 /// Display-safe snapshot of the local Runvil MCP HTTP service shown in the
 /// console's **MCP Servers** tab.
@@ -477,11 +479,26 @@ async fn dispatch_request(req: &RawRequest, state: &ServerState) -> HttpResponse
     }
     if req.method == "GET" && path == "/favicon.ico" {
         return HttpResponse {
-            status: 204,
-            reason: "No Content",
-            content_type: "text/plain; charset=utf-8",
-            extra_headers: Vec::new(),
-            body: Vec::new(),
+            status: 200,
+            reason: "OK",
+            content_type: "image/x-icon",
+            extra_headers: vec![(
+                String::from("Cache-Control"),
+                String::from("public, max-age=86400"),
+            )],
+            body: FAVICON_ICO.to_vec(),
+        };
+    }
+    if req.method == "GET" && path == "/icon.png" {
+        return HttpResponse {
+            status: 200,
+            reason: "OK",
+            content_type: "image/png",
+            extra_headers: vec![(
+                String::from("Cache-Control"),
+                String::from("public, max-age=86400"),
+            )],
+            body: ICON_PNG.to_vec(),
         };
     }
     if req.method == "GET" && path == "/oauth/openrouter/callback" {
@@ -1366,6 +1383,46 @@ mod tests {
         closed.await.unwrap().unwrap();
     }
 
+    async fn assert_console_assets(client: &Client, base: &str) {
+        let html_res = client.get(format!("{base}/")).send().await.expect("GET /");
+        assert_eq!(html_res.status().as_u16(), 200);
+        let csp = html_res
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(csp.contains("img-src 'self'"), "{csp}");
+        let html_text = html_res.text().await.expect("html text");
+        assert!(html_text.contains("Runvil Credentials"));
+        let icon_res = client
+            .get(format!("{base}/icon.png"))
+            .send()
+            .await
+            .expect("GET /icon.png");
+        assert_eq!(icon_res.status().as_u16(), 200);
+        assert_eq!(
+            icon_res
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        let fav_res = client
+            .get(format!("{base}/favicon.ico"))
+            .send()
+            .await
+            .expect("GET /favicon.ico");
+        assert_eq!(fav_res.status().as_u16(), 200);
+        assert_eq!(
+            fav_res
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("image/x-icon")
+        );
+    }
+
     #[tokio::test]
     async fn console_enforces_csrf_token_host_origin_and_never_echoes_raw_secrets() {
         let store = CredentialStore::in_memory();
@@ -1393,11 +1450,8 @@ mod tests {
             .build()
             .expect("client");
 
-        // 1. UI HTML loads without X-Runvil-Token.
-        let html_res = client.get(format!("{base}/")).send().await.expect("GET /");
-        assert_eq!(html_res.status().as_u16(), 200);
-        let html_text = html_res.text().await.expect("html text");
-        assert!(html_text.contains("Runvil Credentials"));
+        // 1. UI HTML and icon assets load without X-Runvil-Token.
+        assert_console_assets(&client, &base).await;
 
         // 2. Missing X-Runvil-Token on /api/status is denied (403).
         let unauth = client

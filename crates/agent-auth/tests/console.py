@@ -123,6 +123,10 @@ class ConsoleTest(unittest.TestCase):
             route.fulfill(content_type="text/javascript", path=Path(__file__).parents[1] / "src/mcp.js")
         elif url == "http://console.test/registry.js":
             route.fulfill(content_type="text/javascript", path=Path(__file__).parents[1] / "src/registry.js")
+        elif url == "http://console.test/icon.png":
+            route.fulfill(content_type="image/png", path=Path(__file__).parents[1] / "assets/icon-64.png")
+        elif url == "http://console.test/favicon.ico":
+            route.fulfill(content_type="image/x-icon", path=Path(__file__).parents[1] / "assets/favicon.ico")
         else:
             route.abort()
 
@@ -345,6 +349,15 @@ class ConsoleTest(unittest.TestCase):
         self.assertEqual(parsed["mcpServers"]["runvil"]["url"], "http://127.0.0.1:8190/mcp")
         self.page.locator("#copyLocalServiceBtn").click()
         self.page.wait_for_function("window.__copied.includes('http://127.0.0.1:8190/mcp')")
+        expect(self.page.locator("#copyLocalServiceBtn")).to_have_attribute("aria-label", "Copied")
+        card_box = card.bounding_box()
+        btn_box = self.page.locator("#copyLocalServiceBtn").bounding_box()
+        self.assertIsNotNone(card_box)
+        self.assertIsNotNone(btn_box)
+        self.assertGreater(btn_box["y"], card_box["y"])
+        self.assertLess(btn_box["x"] + btn_box["width"], card_box["x"] + card_box["width"])
+        self.assertGreater(btn_box["x"], card_box["x"] + card_box["width"] / 2)
+        expect(self.page.locator("#copyLocalServiceBtn svg")).to_be_visible()
 
     def test_paste_json_single_tolerant_and_multi_import(self):
         self.page.locator('button.nav-item[data-filter="mcp"]').click()

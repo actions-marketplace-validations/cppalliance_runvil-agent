@@ -1302,6 +1302,45 @@ export function createMcpController(ctx) {
     return card;
   }
 
+  function svgEl(tag, attrs = {}) {
+    const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      node.setAttribute(k, String(v));
+    }
+    return node;
+  }
+
+  function makeCopyIcon() {
+    const svg = svgEl('svg', {
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '1.8',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true',
+    });
+    svg.append(
+      svgEl('rect', { x: '9', y: '9', width: '11', height: '11', rx: '2' }),
+      svgEl('path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' }),
+    );
+    return svg;
+  }
+
+  function makeCheckIcon() {
+    const svg = svgEl('svg', {
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '2.2',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true',
+    });
+    svg.append(svgEl('polyline', { points: '20 6 9 17 4 12' }));
+    return svg;
+  }
+
   function buildLocalServiceCard(state) {
     const svc = state.localService;
     if (!svc) return null;
@@ -1316,18 +1355,36 @@ export function createMcpController(ctx) {
       el('span', `chip ${svc.running ? 'chip--ok' : ''}`, svc.running ? 'Running' : 'Stopped'),
       el('span', 'chip', svc.installed ? 'Installed' : 'Not installed'),
     );
-    const copyBtn = el('button', 'button button-outline', 'Copy JSON');
+    const copyBtn = el('button', 'button button-outline mcp-copy-btn');
     copyBtn.type = 'button';
     copyBtn.id = 'copyLocalServiceBtn';
+    copyBtn.setAttribute('aria-label', 'Copy JSON');
+    copyBtn.title = 'Copy JSON';
+    copyBtn.append(makeCopyIcon());
+    let copyResetTimer = null;
     copyBtn.addEventListener('click', async () => {
       try {
         await navigator.clipboard.writeText(svc.mcp_snippet);
+        copyBtn.textContent = '';
+        copyBtn.append(makeCheckIcon());
+        copyBtn.classList.add('is-copied');
+        copyBtn.setAttribute('aria-label', 'Copied');
+        copyBtn.title = 'Copied';
+        if (copyResetTimer !== null) clearTimeout(copyResetTimer);
+        copyResetTimer = setTimeout(() => {
+          copyResetTimer = null;
+          copyBtn.textContent = '';
+          copyBtn.append(makeCopyIcon());
+          copyBtn.classList.remove('is-copied');
+          copyBtn.setAttribute('aria-label', 'Copy JSON');
+          copyBtn.title = 'Copy JSON';
+        }, 1500);
         ctx.showToast('Copied Runvil MCP JSON snippet.', 'success');
       } catch {
         ctx.showToast('Clipboard unavailable; copy the JSON snippet below manually.', 'warning');
       }
     });
-    head.append(left, copyBtn);
+    head.append(left);
 
     const meta = el(
       'div',
@@ -1337,7 +1394,7 @@ export function createMcpController(ctx) {
     const pre = el('pre', 'mcp-service-snippet', svc.mcp_snippet);
     pre.id = 'localServiceSnippet';
 
-    card.append(head, meta, pre);
+    card.append(copyBtn, head, meta, pre);
     return card;
   }
 
