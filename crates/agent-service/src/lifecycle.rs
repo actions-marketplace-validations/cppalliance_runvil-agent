@@ -79,10 +79,13 @@ pub async fn read_live_daemon(
 /// it immediately when its `build_id` matches [`current_build_id`], it has
 /// active jobs, or its semantic version is newer than this binary.
 ///
-/// Slow path: acquires an atomic cross-process `daemon.lock` (reclaiming locks
-/// older than 10 seconds), re-checks the live daemon, gracefully stops an idle
-/// older/stale build if present, spawns a detached `<exe> serve` process, and
-/// polls until healthy.
+/// Slow path: waits up to 15 seconds for `daemon.lock` and reclaims locks
+/// at least 30 seconds old. If a recent crash left a lock, the first attempt
+/// can time out. Retry once the lock reaches 30 seconds of age.
+///
+/// With the lock held, re-checks the live daemon, gracefully stops an idle
+/// older build if present, spawns a detached `<exe> serve` process, and polls
+/// until healthy.
 ///
 /// # Errors
 ///
