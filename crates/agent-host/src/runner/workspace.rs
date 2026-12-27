@@ -63,6 +63,7 @@ impl fmt::Debug for Origin {
 
 pub(super) struct Application {
     pub(super) model: ModelOptions,
+    pub(super) plugins: PluginOptions,
     pub(super) approved: Arc<Approved>,
     pub(super) host: Arc<Host>,
     servers: Vec<String>,
@@ -74,6 +75,16 @@ pub(super) struct Application {
 }
 
 impl Application {
+    pub(super) fn check_plugins(&self, requested: &PluginOptions) -> Result<(), Error> {
+        if *requested != PluginOptions::default() && *requested != self.plugins {
+            return Err(Error::setup(
+                "plugins",
+                "use default plugin options or the exact options supplied at startup",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn add_secrets(&self, redactor: &mut Redactor) {
         self.model.add_secrets(redactor);
         for secret in &self.mcp_secrets {
@@ -226,8 +237,8 @@ fn install(
         ..
     } = discover_plugins(&PluginSearchConfig {
         prompt_dir: None,
-        cli_dirs: plugins.dirs,
-        cli_files: plugins.files,
+        cli_dirs: plugins.dirs.clone(),
+        cli_files: plugins.files.clone(),
         user_dir: default_user_plugin_dir(),
         system_dir: sys::default_system_plugin_dir(),
         allow_user_dir: !plugins.no_default && !plugins.no_user,
@@ -308,6 +319,7 @@ fn install(
         .build_with_settings(|p| rag.for_plugin(p, false));
     Ok(Application {
         model,
+        plugins,
         approved,
         host,
         servers,

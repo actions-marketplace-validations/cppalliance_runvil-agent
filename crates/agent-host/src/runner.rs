@@ -190,7 +190,9 @@ pub struct RunRequest {
     pub timeout: Option<NonZeroU64>,
     /// Optional JSONL trace destination.
     pub trace: Option<TraceTarget>,
-    /// Plugin search and allowlist options.
+    /// Plugin search and allowlist options. A started runtime accepts the
+    /// default to inherit its installation, or an exact match for startup.
+    /// Replay checks the recorded roster and permissions against that installation.
     pub plugins: PluginOptions,
     /// Model, provider, and web-search options.
     pub model: ModelOptions,
@@ -701,6 +703,11 @@ async fn prepare_host_and_env(
     if let Err(error) = hooks.runtime.check_scope() {
         return Err(parse_failure(error, redactor, initial_display, offline));
     }
+    if let Some(app) = &hooks.runtime.application
+        && let Err(error) = app.check_plugins(&request.plugins)
+    {
+        return Err(parse_failure(error, redactor, initial_display, offline));
+    }
     let (mut replay_preflight, replay_guard) =
         match replay_preflight(&mut request, &hooks.runtime).await {
             Ok(pair) => pair.unzip(),
@@ -710,7 +717,10 @@ async fn prepare_host_and_env(
     let mut archived = replay_preflight
         .as_mut()
         .and_then(|pre| pre.archived.take());
-    if let Some(preflight) = &replay_preflight {
+    // Parent restrictions narrow discovery, not an existing installation.
+    if hooks.runtime.application.is_none()
+        && let Some(preflight) = &replay_preflight
+    {
         preflight.constrain_plugins(&mut request.plugins);
     }
     if hooks.runtime.application.is_none()
@@ -2634,6 +2644,69 @@ mod tests {
             fork_point: ForkPoint::PauseOrEnd,
         });
         request
+    }
+
+    #[tokio::test]
+    async fn started_runs_and_compatible_replays_record_the_installed_policy() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("policy.db");
+        let options = PluginOptions {
+            no_default: true,
+            no_user: true,
+            ..Default::default()
+        };
+        let start = async |plugins| {
+            SharedRuntime::new()
+                .start(plugins, ModelOptions::default(), Startup::Offline)
+                .await
+                .unwrap()
+        };
+        let runtime = start(options.clone()).await;
+        let mut req = RunRequest::source(
+            "---\nname: test\ndescription: Test\nrunvil: 0\n---\n\n## Run\n\n```lua\nreturn 'ok'\n```\n",
+        );
+        req.model.offline = true;
+        req.journal.journal = Some(path.clone());
+        let record = async |runtime: &SharedRuntime, request| {
+            let RunOutcome::Completed {
+                run_id: Some(id), ..
+            } = runtime.execute(request).await.unwrap()
+            else {
+                panic!("expected a recording");
+            };
+            let journal = Journal::open_existing(&path).await.unwrap().unwrap();
+            let manifest = journal.manifest(id).await.unwrap().unwrap();
+            (id, manifest["agent"]["plugins"]["policy"].clone())
+        };
+        let (id, policy) = record(&runtime, req.clone()).await;
+        assert_eq!(
+            policy,
+            json!({"no_default":true, "no_user":true, "no_system":false})
+        );
+        req.plugins = options;
+        assert_eq!(record(&runtime, req.clone()).await.1, policy);
+        req.plugins.no_system = true;
+        let failure = runtime.execute(req.clone()).await.unwrap_err();
+        assert!(failure.error().unwrap().message.contains("plugin options"));
+
+        let child = start(PluginOptions {
+            no_default: true,
+            ..Default::default()
+        })
+        .await;
+        req.plugins = PluginOptions::default();
+        req.prompt = None;
+        req.origin = Origin::File;
+        req.journal.replay = Some(ReplaySpec {
+            parent_run_id: id,
+            fork_point: ForkPoint::PauseOrEnd,
+        });
+        let (child_id, child_policy) = record(&child, req).await;
+        assert_ne!(id, child_id);
+        assert_eq!(
+            child_policy,
+            json!({"no_default":true, "no_user":false, "no_system":false})
+        );
     }
 
     #[tokio::test]

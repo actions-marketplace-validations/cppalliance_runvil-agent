@@ -18,17 +18,21 @@ pub(super) fn conflict(detail: &str) -> Error {
 // preferences, why would I need this value? Name what would break without it.
 pub(super) fn snapshot(env: &ExecEnv) -> Value {
     let req = &env.request;
+    // A started application already installed its Plugins. Only an unstarted
+    // host discovers them using the request's (possibly narrowed) options.
+    let plugins = env
+        .hooks
+        .runtime
+        .application
+        .as_ref()
+        .map_or(&req.plugins, |app| &app.plugins);
     let workdir = req.workdir.is_some()
         || env
             .jstate
             .pinned
             .as_ref()
             .is_some_and(|parent| parent.agent["policy"]["vfs"] == "workdir");
-    manifest(
-        &req.plugins,
-        &super::workspace::grants(&req.origin),
-        workdir,
-    )
+    manifest(plugins, &super::workspace::grants(&req.origin), workdir)
 }
 
 fn manifest(plugins: &PluginOptions, workspace: &Value, workdir: bool) -> Value {
