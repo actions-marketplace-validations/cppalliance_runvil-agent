@@ -1,6 +1,6 @@
 //! System browser launcher and masked TTY secret reader.
 
-use std::io::{self, BufRead as _, Write as _};
+use std::io::{self, BufRead, Write as _};
 use std::process::{Command, Stdio};
 
 use runvil_types::Error;
@@ -84,19 +84,16 @@ fn launch_platform_browser(_url: &str) -> io::Result<()> {
     ))
 }
 
-/// Reads a single secret line either from piped `stdin` (`from_stdin == true`)
-/// or via masked TTY input (`rpassword::prompt_password`).
+/// Reads one secret from piped `stdin`, removing only the LF or CRLF ending.
+/// For terminal input, writes the prompt to `stderr` and reads without echo
+/// using [`rpassword::read_password`].
 ///
 /// # Errors
 /// Returns an I/O error if the prompt or credential cannot be read or written.
 pub fn read_secret_line(prompt: &str, from_stdin: bool) -> Result<String, Error> {
     if from_stdin {
-        let mut line = String::new();
-        io::stdin()
-            .lock()
-            .read_line(&mut line)
-            .map_err(io_error("could not read the key from stdin"))?;
-        return Ok(line);
+        return read_piped_secret(io::stdin().lock())
+            .map_err(io_error("could not read the key from stdin"));
     }
     let mut stderr = io::stderr().lock();
     write!(stderr, "{prompt}")
@@ -104,4 +101,28 @@ pub fn read_secret_line(prompt: &str, from_stdin: bool) -> Result<String, Error>
         .map_err(io_error("could not display the key prompt"))?;
     drop(stderr);
     rpassword::read_password().map_err(io_error("could not read the key from the terminal"))
+}
+
+fn read_piped_secret(input: impl BufRead) -> io::Result<String> {
+    Ok(input.lines().next().transpose()?.unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn piped_secret_removes_just_the_first_line_ending() {
+        for (input, expected) in [
+            ("abc\r\n", "abc"),
+            ("abc\n", "abc"),
+            ("abc", "abc"),
+            ("", ""),
+            (" abc \r\nnext", " abc "),
+            ("abc\r", "abc\r"),
+        ] {
+            assert_eq!(
+                super::read_piped_secret(input.as_bytes()).unwrap(),
+                expected
+            );
+        }
+    }
 }
