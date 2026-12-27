@@ -29,7 +29,10 @@ pub(crate) async fn execute_mcp(args: McpArgs) -> Result<(), Diagnostic> {
         url: args.url,
         port: args.port.unwrap_or_else(default_port),
         no_autostart: args.no_autostart,
-        idle_timeout_secs: Some(args.idle_timeout.map_or(1_800, std::num::NonZeroU64::get)),
+        idle_timeout_secs: Some(args.idle_timeout.map_or(
+            agent_service::DEFAULT_IDLE_TIMEOUT_SECS,
+            std::num::NonZeroU64::get,
+        )),
         search_rps: args.search_rps,
         no_keyring: args.no_keyring,
         run_dir: None,

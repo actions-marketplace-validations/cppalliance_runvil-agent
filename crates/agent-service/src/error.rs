@@ -7,6 +7,10 @@ use std::io;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ServiceError {
+    /// Invalid daemon launch or service registration settings.
+    #[error("invalid service configuration: {0}")]
+    InvalidConfig(String),
+
     /// Filesystem, process, or loopback socket I/O failure.
     #[error("{0}")]
     Io(#[from] io::Error),

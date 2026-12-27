@@ -19,6 +19,7 @@ mod lifecycle;
 mod os;
 mod probe;
 
+pub use crate::discovery::DEFAULT_IDLE_TIMEOUT_SECS;
 pub use crate::discovery::DEFAULT_PORT;
 pub use crate::discovery::DaemonInfo;
 pub use crate::discovery::ServiceConfig;

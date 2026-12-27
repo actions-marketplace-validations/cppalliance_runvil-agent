@@ -48,7 +48,7 @@ impl Default for BridgeOptions {
             url: None,
             port: DEFAULT_PORT,
             no_autostart: false,
-            idle_timeout_secs: Some(1_800),
+            idle_timeout_secs: Some(agent_service::DEFAULT_IDLE_TIMEOUT_SECS),
             search_rps: None,
             no_keyring: false,
             run_dir: None,

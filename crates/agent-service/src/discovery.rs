@@ -16,7 +16,9 @@ use crate::error::ServiceError;
 /// Default loopback port for the local Runvil daemon (`127.0.0.1:8190`).
 pub const DEFAULT_PORT: u16 = 8190;
 
-pub(crate) const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 1800;
+/// Default idle shutdown interval for an auto-started daemon, in seconds.
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 1_800;
+
 pub(crate) const RUN_DIR_ENV: &str = "RUNVIL_RUN_DIR";
 pub(crate) const SERVE_PORT_ENV: &str = "RUNVIL_SERVE_PORT";
 pub(crate) const DAEMON_FILE_NAME: &str = "daemon.json";
@@ -58,6 +60,29 @@ impl Default for ServiceConfig {
 }
 
 impl ServiceConfig {
+    /// Checks the launch settings before discovery or service registration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError::InvalidConfig`] for a zero idle timeout or a
+    /// search rate that is not finite and positive.
+    pub fn validate(&self) -> Result<(), ServiceError> {
+        if self
+            .search_rps
+            .is_some_and(|rate| !rate.is_finite() || rate <= 0.0)
+        {
+            return Err(ServiceError::InvalidConfig(
+                "search_rps must be finite and positive".into(),
+            ));
+        }
+        if self.idle_timeout_secs == Some(0) {
+            return Err(ServiceError::InvalidConfig(
+                "idle_timeout_secs must be positive or omitted".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Returns the configured loopback port, resolving `0` via
     /// [`Self::default_port`].
     #[must_use]
@@ -492,6 +517,49 @@ mod tests {
                 "--no-keyring",
             ]
         );
+    }
+
+    #[test]
+    fn validates_search_rate_and_optional_idle_timeout() {
+        let mut cfg = ServiceConfig::default();
+        assert_eq!(cfg.idle_timeout_secs, Some(DEFAULT_IDLE_TIMEOUT_SECS));
+        for rate in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            cfg.search_rps = Some(rate);
+            assert!(matches!(
+                cfg.validate(),
+                Err(ServiceError::InvalidConfig(_))
+            ));
+        }
+        cfg.search_rps = Some(0.25);
+        cfg.idle_timeout_secs = Some(0);
+        assert!(matches!(
+            cfg.validate(),
+            Err(ServiceError::InvalidConfig(_))
+        ));
+        cfg.idle_timeout_secs = None;
+        cfg.validate().expect("persistent daemon");
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_settings_before_discovery_or_registration() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = daemon_file_path(dir.path());
+        fs::write(&path, "would be removed by discovery").expect("seed");
+        let cfg = ServiceConfig {
+            idle_timeout_secs: Some(0),
+            run_dir: Some(dir.path().to_owned()),
+            ..ServiceConfig::default()
+        };
+        assert!(matches!(
+            crate::ensure_running(&cfg).await,
+            Err(ServiceError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            crate::install_service(&cfg).await,
+            Err(ServiceError::InvalidConfig(_))
+        ));
+        assert!(path.exists());
+        assert_eq!(fs::read_dir(dir.path()).expect("contents").count(), 1);
     }
 
     #[test]

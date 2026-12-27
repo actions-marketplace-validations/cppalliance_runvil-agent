@@ -83,11 +83,13 @@ impl ServicePlatform {
 ///
 /// # Errors
 ///
-/// Returns [`ServiceError::UnsupportedPlatform`] on unsupported operating
+/// Returns [`ServiceError::InvalidConfig`] for invalid launch settings,
+/// [`ServiceError::UnsupportedPlatform`] on unsupported operating
 /// systems, [`ServiceError::ServiceCommandFailed`] if the OS service tool exits
 /// non-zero, or [`ServiceError::Io`] / [`ServiceError::LaunchFailed`] on
 /// filesystem or startup failures.
 pub async fn install_service(config: &ServiceConfig) -> Result<ServiceStatus, ServiceError> {
+    config.validate()?;
     let platform = ServicePlatform::from_os(std::env::consts::OS)
         .ok_or_else(|| ServiceError::UnsupportedPlatform(std::env::consts::OS.to_owned()))?;
 

@@ -89,12 +89,14 @@ pub async fn read_live_daemon(
 ///
 /// # Errors
 ///
-/// Returns [`ServiceError::Timeout`] if acquiring the lock, stopping a stale
+/// Returns [`ServiceError::InvalidConfig`] for invalid launch settings,
+/// [`ServiceError::Timeout`] if acquiring the lock, stopping a stale
 /// daemon, or waiting for startup exceeds its deadline;
 /// [`ServiceError::LaunchFailed`] if spawning the daemon fails or it exits
 /// early; or [`ServiceError::Io`] / [`ServiceError::Protocol`] on filesystem
 /// or probe errors.
 pub async fn ensure_running(config: &ServiceConfig) -> Result<DaemonInfo, ServiceError> {
+    config.validate()?;
     let dir = config.effective_run_dir();
     let current_version = env!("CARGO_PKG_VERSION");
     let build_id = current_build_id();
