@@ -9,11 +9,9 @@ use agent_service::{
 };
 
 use crate::cli::{McpArgs, ServeArgs, ServiceAction, ServiceArgs};
-use crate::diagnostics::{Diagnostic, ErrorFormat, ExitKind};
+use crate::diagnostics::{Diagnostic, ExitKind};
 
-pub(crate) async fn execute_serve(
-    args: ServeArgs,
-) -> Result<Option<String>, (Diagnostic, ErrorFormat)> {
+pub(crate) async fn execute_serve(args: ServeArgs) -> Result<(), Diagnostic> {
     let options = ServeOptions {
         port: args.port.unwrap_or_else(default_port),
         idle_timeout_secs: args.idle_timeout.map(std::num::NonZeroU64::get),
@@ -23,15 +21,10 @@ pub(crate) async fn execute_serve(
         credentials_dir: None,
         publish_daemon_file: true,
     };
-    serve(options)
-        .await
-        .map(|()| None)
-        .map_err(|err| (map_mcp_error(&err), args.error_format))
+    serve(options).await.map_err(|err| map_mcp_error(&err))
 }
 
-pub(crate) async fn execute_mcp(
-    args: McpArgs,
-) -> Result<Option<String>, (Diagnostic, ErrorFormat)> {
+pub(crate) async fn execute_mcp(args: McpArgs) -> Result<(), Diagnostic> {
     let options = BridgeOptions {
         url: args.url,
         port: args.port.unwrap_or_else(default_port),
@@ -43,13 +36,10 @@ pub(crate) async fn execute_mcp(
     };
     run_stdio_bridge(options)
         .await
-        .map(|()| None)
-        .map_err(|err| (map_mcp_error(&err), args.error_format))
+        .map_err(|err| map_mcp_error(&err))
 }
 
-pub(crate) async fn execute_service(
-    args: ServiceArgs,
-) -> Result<Option<String>, (Diagnostic, ErrorFormat)> {
+pub(crate) async fn execute_service(args: ServiceArgs) -> Result<String, Diagnostic> {
     let port = args.port.unwrap_or_else(default_port);
     let cfg = ServiceConfig {
         port,
@@ -61,13 +51,11 @@ pub(crate) async fn execute_service(
     };
 
     match args.action {
-        ServiceAction::Install => {
-            run_service_install(&cfg, port, args.json, args.error_format).await
-        }
-        ServiceAction::Uninstall => run_service_uninstall(args.json, args.error_format).await,
-        ServiceAction::Status => run_service_status(&cfg, args.json, args.error_format).await,
-        ServiceAction::Start => run_service_start(&cfg, args.json, args.error_format).await,
-        ServiceAction::Stop => run_service_stop(args.json, args.error_format).await,
+        ServiceAction::Install => run_service_install(&cfg, port, args.json).await,
+        ServiceAction::Uninstall => run_service_uninstall(args.json).await,
+        ServiceAction::Status => run_service_status(&cfg, args.json).await,
+        ServiceAction::Start => run_service_start(&cfg, args.json).await,
+        ServiceAction::Stop => run_service_stop(args.json).await,
     }
 }
 
@@ -75,13 +63,12 @@ async fn run_service_install(
     cfg: &ServiceConfig,
     port: u16,
     as_json: bool,
-    error_format: ErrorFormat,
-) -> Result<Option<String>, (Diagnostic, ErrorFormat)> {
+) -> Result<String, Diagnostic> {
     let status = install_service(cfg)
         .await
-        .map_err(|err| (map_service_error(&err), error_format))?;
+        .map_err(|err| map_service_error(&err))?;
     if as_json {
-        return Ok(Some(format_json_line(&status)));
+        return Ok(format_json_line(&status));
     }
     let mut out = String::new();
     let _ = writeln!(
@@ -106,42 +93,35 @@ async fn run_service_install(
         out,
         "(Optional stdio fallback when the service is not installed and `runvil` is on PATH: {{\"command\": \"runvil\", \"args\": [\"mcp\"]}})"
     );
-    Ok(Some(out))
+    Ok(out)
 }
 
-async fn run_service_uninstall(
-    as_json: bool,
-    error_format: ErrorFormat,
-) -> Result<Option<String>, (Diagnostic, ErrorFormat)> {
+async fn run_service_uninstall(as_json: bool) -> Result<String, Diagnostic> {
     let removed = uninstall_service(&run_dir())
         .await
-        .map_err(|err| (map_service_error(&err), error_format))?;
+        .map_err(|err| map_service_error(&err))?;
     if as_json {
-        return Ok(Some(format_json_line(
+        return Ok(format_json_line(
             &serde_json::json!({ "uninstalled": removed }),
-        )));
+        ));
     }
     if removed {
-        Ok(Some(String::from(
+        Ok(String::from(
             "Uninstalled Runvil background service and stopped daemon.\n",
-        )))
+        ))
     } else {
-        Ok(Some(String::from(
+        Ok(String::from(
             "No installed Runvil background service or running daemon found.\n",
-        )))
+        ))
     }
 }
 
-async fn run_service_status(
-    cfg: &ServiceConfig,
-    as_json: bool,
-    error_format: ErrorFormat,
-) -> Result<Option<String>, (Diagnostic, ErrorFormat)> {
+async fn run_service_status(cfg: &ServiceConfig, as_json: bool) -> Result<String, Diagnostic> {
     let status = service_status(cfg)
         .await
-        .map_err(|err| (map_service_error(&err), error_format))?;
+        .map_err(|err| map_service_error(&err))?;
     if as_json {
-        return Ok(Some(format_json_line(&status)));
+        return Ok(format_json_line(&status));
     }
     let mut out = String::new();
     let _ = writeln!(
@@ -169,48 +149,39 @@ async fn run_service_status(
         let _ = writeln!(out, "  daemon: stopped");
         let _ = writeln!(out, "  configured mcp endpoint: {}", status.mcp_url);
     }
-    Ok(Some(out))
+    Ok(out)
 }
 
-async fn run_service_start(
-    cfg: &ServiceConfig,
-    as_json: bool,
-    error_format: ErrorFormat,
-) -> Result<Option<String>, (Diagnostic, ErrorFormat)> {
+async fn run_service_start(cfg: &ServiceConfig, as_json: bool) -> Result<String, Diagnostic> {
     let info = ensure_running(cfg)
         .await
-        .map_err(|err| (map_service_error(&err), error_format))?;
+        .map_err(|err| map_service_error(&err))?;
     if as_json {
-        return Ok(Some(format_json_line(&serde_json::json!({
+        return Ok(format_json_line(&serde_json::json!({
             "running": true,
             "pid": info.pid,
             "port": info.port,
             "mcp_url": info.mcp_url(),
-        }))));
+        })));
     }
-    Ok(Some(format!(
+    Ok(format!(
         "Runvil MCP daemon running at {} (pid {})\n",
         info.mcp_url(),
         info.pid
-    )))
+    ))
 }
 
-async fn run_service_stop(
-    as_json: bool,
-    error_format: ErrorFormat,
-) -> Result<Option<String>, (Diagnostic, ErrorFormat)> {
+async fn run_service_stop(as_json: bool) -> Result<String, Diagnostic> {
     let stopped = stop_daemon(&run_dir())
         .await
-        .map_err(|err| (map_service_error(&err), error_format))?;
+        .map_err(|err| map_service_error(&err))?;
     if as_json {
-        return Ok(Some(format_json_line(
-            &serde_json::json!({ "stopped": stopped }),
-        )));
+        return Ok(format_json_line(&serde_json::json!({ "stopped": stopped })));
     }
     if stopped {
-        Ok(Some(String::from("Stopped Runvil MCP daemon.\n")))
+        Ok(String::from("Stopped Runvil MCP daemon.\n"))
     } else {
-        Ok(Some(String::from("No running Runvil MCP daemon found.\n")))
+        Ok(String::from("No running Runvil MCP daemon found.\n"))
     }
 }
 

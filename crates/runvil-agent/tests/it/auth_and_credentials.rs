@@ -114,6 +114,38 @@ fn openai_discovery_lists_both_routes_and_custom_responses_survives_reload() {
 }
 
 #[test]
+fn dispatch_keeps_output_and_diagnostic_formats_separate() {
+    let dir = TempDir::new().unwrap();
+    let roles = isolated_bin(dir.path())
+        .args(["models", "--json", "role"])
+        .output()
+        .unwrap();
+    assert!(roles.status.success());
+    assert!(
+        serde_json::from_slice::<Value>(&roles.stdout)
+            .unwrap()
+            .is_object()
+    );
+
+    for (args, code) in [
+        (
+            ["auth", "--error-format", "json", "remove", "unknown"],
+            "auth.unknown_provider",
+        ),
+        (
+            ["models", "--error-format", "json", "role", "unknown"],
+            "auth.invalid_input",
+        ),
+    ] {
+        let output = isolated_bin(dir.path()).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(diagnostic["code"], code);
+    }
+}
+
+#[test]
 fn shared_store_errors_preserve_cli_diagnostics_and_redaction() {
     let temp = TempDir::new().unwrap();
     let creds = temp.path();

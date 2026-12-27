@@ -37,11 +37,11 @@ fn main() -> ExitCode {
             let error_format = error.error_format;
             let redactor = Redactor::from_env(None);
             let diag = error.into_diagnostic();
-            eprintln!("{}", diagnostics::render(&diag, error_format, &redactor));
+            let status = render_error(&diag, error_format, &redactor);
             if error_format == ErrorFormat::Text {
                 eprintln!("\n{}", cli::usage());
             }
-            return diagnostics::exit_code(ExitKind::UsageOrCheck);
+            return status;
         }
     };
 
@@ -75,32 +75,15 @@ async fn dispatch(outcome: ParseOutcome) -> ExitCode {
         ParseOutcome::Help(_) => ExitCode::SUCCESS,
         ParseOutcome::Daemon(args) => daemon_cmd::execute(*args).await,
         ParseOutcome::Mcp(args) => {
-            let redactor = Redactor::from_env(None);
-            let format = args.error_format;
-            match mcp_cmd::execute_mcp(*args).await {
-                Ok(Some(text)) => emit_stdout(&text, format),
-                Ok(None) => ExitCode::SUCCESS,
-                Err((diag, fmt)) => render_error(&diag, fmt, &redactor),
-            }
+            finish_server(args.error_format, mcp_cmd::execute_mcp(*args).await)
         }
         ParseOutcome::Serve(args) => {
-            let redactor = Redactor::from_env(None);
-            let format = args.error_format;
-            match mcp_cmd::execute_serve(*args).await {
-                Ok(Some(text)) => emit_stdout(&text, format),
-                Ok(None) => ExitCode::SUCCESS,
-                Err((diag, fmt)) => render_error(&diag, fmt, &redactor),
-            }
+            finish_server(args.error_format, mcp_cmd::execute_serve(*args).await)
         }
-        ParseOutcome::Service(args) => {
-            let redactor = Redactor::from_env(None);
-            let format = args.error_format;
-            match mcp_cmd::execute_service(*args).await {
-                Ok(Some(text)) => emit_stdout(&text, format),
-                Ok(None) => ExitCode::SUCCESS,
-                Err((diag, fmt)) => render_error(&diag, fmt, &redactor),
-            }
-        }
+        ParseOutcome::Service(args) => finish_command(
+            args.error_format,
+            mcp_cmd::execute_service(*args).await.map(Some),
+        ),
         ParseOutcome::HelpModel => help_model().await,
         ParseOutcome::Doc(args) => {
             let plugins = args.plugin_options();
@@ -119,22 +102,10 @@ async fn dispatch(outcome: ParseOutcome) -> ExitCode {
             }
         }
         ParseOutcome::Auth(args) => {
-            let redactor = Redactor::from_env(None);
-            let format = args.error_format;
-            match auth_cmd::execute_auth(*args).await {
-                Ok(Some(text)) => emit_stdout(&text, format),
-                Ok(None) => ExitCode::SUCCESS,
-                Err((diag, fmt)) => auth_cmd::render_auth_failure(&diag, fmt, &redactor),
-            }
+            finish_command(args.error_format, auth_cmd::execute_auth(*args).await)
         }
         ParseOutcome::Models(args) => {
-            let redactor = Redactor::from_env(None);
-            let format = args.error_format;
-            match auth_cmd::execute_models(*args).await {
-                Ok(Some(text)) => emit_stdout(&text, format),
-                Ok(None) => ExitCode::SUCCESS,
-                Err((diag, fmt)) => auth_cmd::render_auth_failure(&diag, fmt, &redactor),
-            }
+            finish_command(args.error_format, auth_cmd::execute_models(*args).await)
         }
         ParseOutcome::Runs(args) => {
             let redactor = Redactor::from_env(None);
@@ -155,6 +126,21 @@ async fn dispatch(outcome: ParseOutcome) -> ExitCode {
             no_keyring,
             error_format,
         } => run_with_credentials(*request, no_keyring, error_format).await,
+    }
+}
+
+fn finish_server(format: ErrorFormat, result: Result<(), Diagnostic>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(diag) => render_error(&diag, format, &Redactor::from_env(None)),
+    }
+}
+
+fn finish_command(format: ErrorFormat, result: Result<Option<String>, Diagnostic>) -> ExitCode {
+    match result {
+        Ok(Some(text)) => emit_stdout(&text, format),
+        Ok(None) => ExitCode::SUCCESS,
+        Err(diag) => render_error(&diag, format, &Redactor::from_env(None)),
     }
 }
 

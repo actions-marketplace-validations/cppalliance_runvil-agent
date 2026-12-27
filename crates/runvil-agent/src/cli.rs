@@ -230,10 +230,6 @@ pub(crate) struct ModelsRoleArgs {
     pub(crate) model: Option<String>,
     #[arg(long, requires = "role", help = "Clear ROLE so it inherits `default`")]
     pub(crate) clear: bool,
-    #[arg(from_global)]
-    pub(crate) json: bool,
-    #[arg(from_global)]
-    pub(crate) error_format: ErrorFormat,
 }
 
 #[derive(Debug, PartialEq, Eq, Args)]
@@ -337,8 +333,6 @@ pub(crate) struct AuthAddEndpointArgs {
     pub(crate) dialect: String,
     #[arg(long, help = "Read optional API key from stdin and store in keyring")]
     pub(crate) stdin: bool,
-    #[arg(from_global)]
-    pub(crate) error_format: ErrorFormat,
 }
 
 #[derive(Debug, PartialEq, Eq, Args)]
@@ -355,16 +349,12 @@ pub(crate) struct AuthUiArgs {
         help = "Start the console without launching a browser window"
     )]
     pub(crate) no_open: bool,
-    #[arg(from_global)]
-    pub(crate) error_format: ErrorFormat,
 }
 
 #[derive(Debug, PartialEq, Eq, Args)]
 pub(crate) struct AuthStatusArgs {
     #[arg(long, help = "Emit JSON status array")]
     pub(crate) json: bool,
-    #[arg(from_global)]
-    pub(crate) error_format: ErrorFormat,
 }
 
 #[derive(Debug, PartialEq, Eq, Args)]
@@ -389,8 +379,6 @@ pub(crate) struct AuthSetArgs {
         help = "Probe the upstream API endpoint to verify the key before saving"
     )]
     pub(crate) verify: bool,
-    #[arg(from_global)]
-    pub(crate) error_format: ErrorFormat,
 }
 
 #[derive(Debug, PartialEq, Eq, Args)]
@@ -401,8 +389,6 @@ pub(crate) struct AuthRemoveArgs {
         help = "Provider id or env var name to delete from stored credentials"
     )]
     pub(crate) provider: String,
-    #[arg(from_global)]
-    pub(crate) error_format: ErrorFormat,
 }
 
 #[derive(Debug, PartialEq, Eq, Args)]
@@ -415,8 +401,6 @@ pub(crate) struct AuthTestArgs {
     pub(crate) provider: Option<String>,
     #[arg(long, help = "Emit JSON verification report")]
     pub(crate) json: bool,
-    #[arg(from_global)]
-    pub(crate) error_format: ErrorFormat,
 }
 
 #[derive(Debug, PartialEq, Eq, Args)]
@@ -433,8 +417,6 @@ pub(crate) struct AuthLoginArgs {
         help = "Print the authorization URL without opening a browser"
     )]
     pub(crate) no_open: bool,
-    #[arg(from_global)]
-    pub(crate) error_format: ErrorFormat,
 }
 
 #[derive(Debug, PartialEq, Eq, Args)]
@@ -964,13 +946,11 @@ fn finish_parse(command: RawCommand) -> Result<ParseOutcome, CliError> {
                     Some(AuthSubcommand::Login(AuthLoginArgs {
                         provider: String::from("openrouter"),
                         no_open: login.no_open,
-                        error_format: login.error_format,
                     }))
                 }
                 _ => Some(AuthSubcommand::Ui(AuthUiArgs {
                     focus: login.provider,
                     no_open: login.no_open,
-                    error_format: login.error_format,
                 })),
             };
             Ok(ParseOutcome::Auth(Box::new(AuthArgs {
