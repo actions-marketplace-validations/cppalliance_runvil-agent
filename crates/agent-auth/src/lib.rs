@@ -21,9 +21,9 @@ pub use runvil_client::Dialect;
 pub use runvil_keys::{
     ConfigUsage, CredentialSource, CredentialStatus, KeyStore as CredentialStore, McpEnv,
     McpKeyValue, McpServer, McpServerInput, McpServerSpec, McpServerStatus, McpTarget,
-    McpTargetCheck, McpTargetInput, Provider, ProviderEntry, ResolvedMcpHttp, ResolvedMcpServer,
-    ResolvedMcpTarget, SavedEndpoint, SavedMcpServer, StorageKind, VALID_ROLES, catalog,
-    check_mcp_target, find_provider, parse_role,
+    McpTargetCheck, McpTargetInput, Provider, ProviderEntry, ProviderKind, ResolvedMcpHttp,
+    ResolvedMcpServer, ResolvedMcpTarget, SavedEndpoint, SavedMcpServer, StorageKind, VALID_ROLES,
+    catalog, check_mcp_target, find_provider, parse_role,
 };
 
 pub use crate::browser::read_secret_line;

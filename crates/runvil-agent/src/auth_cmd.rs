@@ -205,7 +205,7 @@ async fn run_set(mut args: AuthSetArgs) -> Result<(), Diagnostic> {
     let entry = provider.entry().clone();
     // A Hub token is bound to its saved root. If HF_ENDPOINT selects a
     // mirror, save the same root that receives the verification request.
-    if entry.key_env == "HF_TOKEN" && args.url.is_none() {
+    if entry.kind == agent_auth::ProviderKind::Asset && args.url.is_none() {
         args.url = Some(provider.resolve().map_err(map_auth_error)?.base_url.into());
     }
     let from_stdin = args.stdin || !io::stdin().is_terminal();
