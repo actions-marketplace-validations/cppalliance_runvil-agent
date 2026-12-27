@@ -46,6 +46,8 @@ Use `run.paused_at_seq` as `--at N` to exclude cleanup. At 16 you see records 0 
 
 Replay forks a child in a writable journal. Omit `--prompt` to reuse archived sources and input. Supply it even for in-place edits. Lua restarts and checks the recorded prefix. Mismatches stop replay. The default cutoff is the parent's clean pause or end. `--until-record 0` repeats **all** work, including writes. Local shortcuts `runvil continue 1`, `runvil step 1` and `runvil step 1 --effect` continue, step a section or step an effect. Repeat custom journal paths and follow each child ID. See `runvil doc replay` for named stops and task filters.
 
+Use `run`, `replay` or `continue` for `--stop-before`, `--stop-after`, `--step`, `--step-section` and `--step-effect`. The `step` command takes `--effect` to switch from section to effect stepping and accepts `--task` to select a task.
+
 Replay requires a complete setup and prefix. Resupply trusted Plugins for setup and preludes. Recorded replies restore memory filesystem writes. After skipping an external Plugin call or render, Agent blocks live calls and renders across that Plugin's Packs because private state may differ. Bundled Plugins support continuation.
 
 If `fast` used A yesterday and uses B today, replay returns A's saved replies. New calls, including unanswered requests at the cutoff, use current settings and can send earlier messages and tool results to B. Providers may reject incompatible conversation data. `models.available()` sees today's local catalog, so branching on model details can diverge.

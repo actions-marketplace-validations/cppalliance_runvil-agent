@@ -36,5 +36,7 @@ List model bindings with `runvil models --json role`. Clear one with `runvil mod
 
 Try `runvil doc replay` or `runvil_doc({"topics":["replay"]})` to pause and edit this example. To inspect a pause before cleanup, pass `run.paused_at_seq` from inspection JSON to `--at`, or `pause_seq` from the job to `at`.
 
+Use `runvil step 1` for one section or `runvil step 1 --effect` for one effect. For a named stop use `runvil continue 1 --stop-before Greet`.
+
 For syntax request `engine/language`, for a directory `workspaces`, for a lost reply `jobs`.
 

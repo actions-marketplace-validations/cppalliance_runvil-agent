@@ -904,7 +904,7 @@ fn prepare_argv(cmd: &Command, raw_args: Vec<String>) -> (Vec<String>, ErrorForm
 fn finish_parse(command: RawCommand) -> Result<ParseOutcome, CliError> {
     match command {
         RawCommand::Run(raw) => {
-            let common = raw.common.into_common(false)?;
+            let common = raw.common.into_common(raw.stop)?;
             let Some(prompt) = raw.prompt.into_path() else {
                 return Err(CliError {
                     message: String::from("missing required prompt file"),
@@ -922,11 +922,15 @@ fn finish_parse(command: RawCommand) -> Result<ParseOutcome, CliError> {
                 error_format,
             })
         }
-        RawCommand::Replay(raw) | RawCommand::Continue(raw) => finish_replay(*raw, false),
-        RawCommand::Step(mut raw) => {
-            raw.replay.common.stop.step_effect |= raw.effect;
-            finish_replay(raw.replay, true)
-        }
+        RawCommand::Replay(raw) | RawCommand::Continue(raw) => finish_replay(raw.replay, raw.stop),
+        RawCommand::Step(raw) => finish_replay(
+            raw.replay,
+            RawStopArgs {
+                step_effect: raw.effect,
+                step_section: !raw.effect,
+                ..RawStopArgs::default()
+            },
+        ),
         RawCommand::Runs(runs) => Ok(ParseOutcome::Runs(runs)),
         RawCommand::Inspect(inspect) => Ok(ParseOutcome::Inspect(inspect)),
         RawCommand::Doc(doc) => Ok(ParseOutcome::Doc(doc)),
@@ -979,14 +983,14 @@ fn finish_parse(command: RawCommand) -> Result<ParseOutcome, CliError> {
     }
 }
 
-fn finish_replay(raw: RawReplayArgs, step: bool) -> Result<ParseOutcome, CliError> {
+fn finish_replay(raw: RawReplayBaseArgs, stop: RawStopArgs) -> Result<ParseOutcome, CliError> {
     let spec = ReplaySpec {
         parent_run_id: raw.run_id,
         fork_point: raw.cutoff.into_fork_point(),
     };
     let (request, no_keyring, error_format) =
         raw.common
-            .into_common(step)?
+            .into_common(stop)?
             .into_request(raw.prompt.into_path(), false, Some(spec));
     Ok(ParseOutcome::Run {
         request: Box::new(request),
@@ -1088,10 +1092,20 @@ struct RawRunArgs {
     check: bool,
     #[command(flatten)]
     common: RawCommonRunArgs,
+    #[command(flatten)]
+    stop: RawStopArgs,
 }
 
 #[derive(Args)]
 struct RawReplayArgs {
+    #[command(flatten)]
+    replay: RawReplayBaseArgs,
+    #[command(flatten)]
+    stop: RawStopArgs,
+}
+
+#[derive(Args)]
+struct RawReplayBaseArgs {
     #[arg(
         value_name = "RUN_ID",
         allow_negative_numbers = true,
@@ -1110,12 +1124,8 @@ struct RawReplayArgs {
 #[derive(Args)]
 struct RawStepArgs {
     #[command(flatten)]
-    replay: RawReplayArgs,
-    #[arg(
-        long,
-        conflicts_with = "breakpoint",
-        help = "Step one live effect answer instead of one section"
-    )]
+    replay: RawReplayBaseArgs,
+    #[arg(long, help = "Step one live effect answer instead of one section")]
     effect: bool,
 }
 
@@ -1259,8 +1269,6 @@ struct RawCommonRunArgs {
         help = "Record or read the SQLite journal at PATH. Ordinary runs need this flag or RUNVIL_JOURNAL to record. Breakpoints and store dumps enable recording automatically"
     )]
     journal: Option<PathBuf>,
-    #[command(flatten)]
-    stop: RawStopArgs,
     #[arg(
         long = "task",
         value_name = "TASK_ID",
@@ -1286,14 +1294,14 @@ struct RawCommonRunArgs {
 }
 
 impl RawCommonRunArgs {
-    fn into_common(self, step: bool) -> Result<CommonRunArgs, CliError> {
+    fn into_common(self, stop: RawStopArgs) -> Result<CommonRunArgs, CliError> {
         let invalid = |message| CliError {
             message,
             fix: String::from("See `runvil doc cli` for run and replay options."),
             error_format: self.error_format,
         };
         let has_task = self.task_id.is_some();
-        let breakpoint = self.stop.into_condition(self.task_id, step);
+        let breakpoint = stop.into_condition(self.task_id);
         if has_task && breakpoint.is_none() {
             return Err(invalid("--task requires a breakpoint or step".into()));
         }
@@ -1324,7 +1332,7 @@ impl RawCommonRunArgs {
     }
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(id = "breakpoint", multiple = false)]
 struct RawStopArgs {
     #[arg(
@@ -1360,14 +1368,14 @@ struct RawStopArgs {
 }
 
 impl RawStopArgs {
-    fn into_condition(self, task_id: Option<String>, step: bool) -> Option<StopCondition> {
+    fn into_condition(self, task_id: Option<String>) -> Option<StopCondition> {
         if let Some(section) = self.stop_before {
             Some(StopCondition::BeforeSection { section, task_id })
         } else if let Some(section) = self.stop_after {
             Some(StopCondition::AfterSection { section, task_id })
         } else if self.step_effect || self.step.as_deref() == Some("effect") {
             Some(StopCondition::NextEffect { task_id })
-        } else if self.step_section || self.step.is_some() || step {
+        } else if self.step_section || self.step.is_some() {
             Some(StopCondition::NextSection { task_id })
         } else {
             None
@@ -1737,6 +1745,22 @@ fn has_positional_after(cmd: &Command, remaining: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn step_rejects_breakpoints_available_to_other_commands() {
+        for selector in [
+            &["--stop-before", "A"][..],
+            &["--stop-after", "A"],
+            &["--step", "effect"],
+            &["--step-section"],
+            &["--step-effect"],
+        ] {
+            assert!(parse(["step", "7"].into_iter().chain(selector.iter().copied())).is_err());
+            for prefix in [["run", "p.md"], ["replay", "7"], ["continue", "7"]] {
+                assert!(parse(prefix.into_iter().chain(selector.iter().copied())).is_ok());
+            }
+        }
+    }
 
     #[test]
     fn shared_flags_work_on_either_side_of_subcommands() {
