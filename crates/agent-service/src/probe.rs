@@ -77,13 +77,12 @@ async fn probe_health_inner(port: u16) -> Result<HealthSnapshot, ServiceError> {
 /// Sends `POST http://127.0.0.1:<port>/internal/shutdown` with a bearer token.
 ///
 /// Returns `Ok(true)` if the daemon accepted the shutdown with a 2xx HTTP
-/// status, or `Ok(false)` if the port refused the connection or the daemon
-/// rejected the request with a non-2xx status (such as `401 Unauthorized`).
+/// status, or `Ok(false)` if the port refused the connection.
 ///
 /// # Errors
 ///
 /// Returns [`ServiceError::Protocol`] if `token` contains line breaks or the
-/// HTTP response is malformed, [`ServiceError::Timeout`] if the request exceeds
+/// HTTP response is malformed or non-2xx, [`ServiceError::Timeout`] if the request exceeds
 /// `timeout`, or [`ServiceError::Io`] on unexpected socket errors.
 pub async fn request_shutdown(
     port: u16,
@@ -125,7 +124,12 @@ async fn request_shutdown_inner(port: u16, token: &str) -> Result<bool, ServiceE
     stream.flush().await?;
 
     let (status, _body) = read_http_response(&mut stream).await?;
-    Ok((200..300).contains(&status))
+    if !(200..300).contains(&status) {
+        return Err(ServiceError::Protocol(format!(
+            "POST /internal/shutdown returned HTTP {status}"
+        )));
+    }
+    Ok(true)
 }
 
 struct ParsedHead {
@@ -493,8 +497,8 @@ mod tests {
 
         let rejected = request_shutdown(port, "wrong-tok", Duration::from_secs(2))
             .await
-            .expect("unauthorized shutdown");
-        assert!(!rejected);
+            .expect_err("unauthorized shutdown");
+        assert!(matches!(rejected, ServiceError::Protocol(msg) if msg.contains("401")));
 
         server.await.expect("server join");
 

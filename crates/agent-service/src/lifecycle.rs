@@ -23,7 +23,12 @@ const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(15);
 
 static LOCK_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
+// Windows can take over two seconds to report a refused loopback connection.
+const HEALTH_PROBE_TIMEOUT: Duration = if cfg!(windows) {
+    Duration::from_secs(3)
+} else {
+    Duration::from_millis(750)
+};
 const SHUTDOWN_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -34,14 +39,13 @@ const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// Reads `daemon.json` from `dir`, probes `/health`, and verifies that the
 /// responding daemon's PID matches `daemon.json`.
 ///
-/// If `daemon.json` is absent, returns `Ok(None)`. If the file is corrupt, the
-/// daemon does not answer `/health`, or the reported PID does not match, the
-/// stale `daemon.json` is removed and `Ok(None)` is returned.
+/// Returns `Ok(None)` for missing discovery data. Removes stale data on a
+/// corrupt file, a refused connection, or a different responding PID.
 ///
 /// # Errors
 ///
-/// Returns [`ServiceError::Io`] if `daemon.json` cannot be read for a reason
-/// other than `NotFound`.
+/// Returns filesystem errors and propagates inconclusive health failures
+/// without removing the record.
 pub async fn read_live_daemon(
     dir: &Path,
 ) -> Result<Option<(DaemonInfo, HealthSnapshot)>, ServiceError> {
@@ -49,19 +53,23 @@ pub async fn read_live_daemon(
         Ok(Some(info)) => info,
         Ok(None) => return Ok(None),
         Err(ServiceError::Json(_)) => {
-            let _ = remove_daemon_file(dir, None);
+            remove_daemon_file(dir, None)?;
             return Ok(None);
         }
         Err(err) => return Err(err),
     };
 
     match probe_health(info.port, HEALTH_PROBE_TIMEOUT).await {
-        Ok(health) if health.pid == info.pid => Ok(Some((info, health))),
-        Ok(_) | Err(_) => {
-            let _ = remove_daemon_file(dir, Some(info.pid));
-            Ok(None)
+        Ok(health) if health.status != "ok" => {
+            return Err(ServiceError::Protocol("daemon is not healthy".into()));
         }
+        Ok(health) if health.pid == info.pid => return Ok(Some((info, health))),
+        Ok(_) => {}
+        Err(ServiceError::Io(err)) if err.kind() == ErrorKind::ConnectionRefused => {}
+        Err(err) => return Err(err),
     }
+    remove_daemon_file(dir, Some(info.pid))?;
+    Ok(None)
 }
 
 /// Ensures a healthy local Runvil daemon is running and returns its
@@ -102,9 +110,7 @@ pub async fn ensure_running(config: &ServiceConfig) -> Result<DaemonInfo, Servic
             notify_busy_upgrade(&health, &build_id);
             return Ok(info);
         }
-        let _ = request_shutdown(info.port, &info.token, SHUTDOWN_REQUEST_TIMEOUT).await?;
-        wait_for_daemon_exit(info.port, info.pid, SHUTDOWN_WAIT_TIMEOUT).await?;
-        remove_daemon_file(&dir, Some(info.pid))?;
+        stop_verified_daemon(&dir, &info).await?;
     }
 
     let mut child = spawn_detached_daemon(config, &dir)?;
@@ -123,25 +129,24 @@ pub async fn ensure_running(config: &ServiceConfig) -> Result<DaemonInfo, Servic
 /// kept answering `/health` after 3 seconds, or [`ServiceError::Io`] /
 /// [`ServiceError::Protocol`] on filesystem or HTTP errors.
 pub async fn stop_daemon(dir: &Path) -> Result<bool, ServiceError> {
-    let info = match read_daemon_file(dir) {
-        Ok(Some(info)) => info,
-        Ok(None) => return Ok(false),
-        Err(ServiceError::Json(_)) => {
-            remove_daemon_file(dir, None)?;
-            return Ok(false);
-        }
-        Err(err) => return Err(err),
-    };
-
-    let accepted = request_shutdown(info.port, &info.token, SHUTDOWN_REQUEST_TIMEOUT).await?;
-    if !accepted {
-        remove_daemon_file(dir, Some(info.pid))?;
+    let Some((info, _)) = read_live_daemon(dir).await? else {
         return Ok(false);
-    }
+    };
+    stop_verified_daemon(dir, &info).await
+}
 
-    wait_for_daemon_exit(info.port, info.pid, SHUTDOWN_WAIT_TIMEOUT).await?;
+async fn stop_verified_daemon(dir: &Path, info: &DaemonInfo) -> Result<bool, ServiceError> {
+    if read_daemon_file(dir)?.as_ref() != Some(info) {
+        return Err(ServiceError::Protocol(
+            "daemon changed during shutdown; check service status and retry".into(),
+        ));
+    }
+    let accepted = request_shutdown(info.port, &info.token, SHUTDOWN_REQUEST_TIMEOUT).await?;
+    if accepted {
+        wait_for_daemon_exit(info.port, info.pid, SHUTDOWN_WAIT_TIMEOUT).await?;
+    }
     remove_daemon_file(dir, Some(info.pid))?;
-    Ok(true)
+    Ok(accepted)
 }
 
 fn notify_busy_upgrade(health: &HealthSnapshot, current_build_id: &str) {
@@ -253,9 +258,13 @@ async fn wait_for_daemon_exit(
 ) -> Result<(), ServiceError> {
     let deadline = Instant::now() + timeout;
     loop {
-        match probe_health(port, HEALTH_PROBE_TIMEOUT).await {
-            Ok(health) if health.pid == expected_pid => {}
-            Ok(_) | Err(_) => return Ok(()),
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match probe_health(port, HEALTH_PROBE_TIMEOUT.min(remaining)).await {
+            Ok(health) if health.pid != expected_pid => return Ok(()),
+            Err(ServiceError::Io(err)) if err.kind() == ErrorKind::ConnectionRefused => {
+                return Ok(());
+            }
+            _ => {}
         }
         if Instant::now() >= deadline {
             return Err(ServiceError::Timeout(format!(
@@ -698,7 +707,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_live_daemon_cleans_stale_file_on_pid_mismatch() {
+    async fn stop_cleans_stale_file_without_sending_token_on_pid_mismatch() {
         let dir = TempDir::new().expect("tempdir");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
@@ -719,7 +728,10 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.expect("accept");
             let mut req = [0_u8; 512];
-            let _ = sock.read(&mut req).await;
+            let n = sock.read(&mut req).await.expect("read");
+            let request = String::from_utf8_lossy(&req[..n]);
+            assert!(request.starts_with("GET /health "));
+            assert!(!request.contains("old-token"));
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{health_json}",
                 health_json.len()
@@ -727,10 +739,61 @@ mod tests {
             let _ = sock.write_all(resp.as_bytes()).await;
         });
 
-        let live = read_live_daemon(dir.path()).await.expect("read live");
-        assert_eq!(live, None);
+        assert!(!stop_daemon(dir.path()).await.expect("stale record"));
         assert!(!dir.path().join("daemon.json").exists());
         server.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn stop_and_upgrade_keep_discovery_on_inconclusive_health_or_rejection() {
+        for (upgrade, statuses) in [
+            (false, vec![503]),
+            (false, vec![200, 401]),
+            (true, vec![200, 200, 500]),
+        ] {
+            let dir = TempDir::new().expect("tempdir");
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let info = DaemonInfo {
+                port: listener.local_addr().expect("addr").port(),
+                pid: 77,
+                token: "fixture".into(),
+                version: "0.0.0".into(),
+                build_id: "old".into(),
+                started_at: "0".into(),
+            };
+            write_daemon_file(dir.path(), &info).expect("write");
+            let health = serde_json::to_string(&make_health("0.0.0", "old", 0, 77)).expect("json");
+            let expected = statuses.last().expect("status").to_string();
+            let server = tokio::spawn(async move {
+                for status in statuses {
+                    let (mut sock, _) = listener.accept().await.expect("accept");
+                    let mut req = [0; 1024];
+                    let n = sock.read(&mut req).await.expect("read");
+                    let shutdown = matches!(status, 401 | 500);
+                    assert_eq!(req[..n].starts_with(b"POST /internal/shutdown "), shutdown);
+                    let body = if status == 200 { health.as_str() } else { "" };
+                    let resp = format!(
+                        "HTTP/1.1 {status} test\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.expect("write");
+                }
+            });
+            let err = if upgrade {
+                ensure_running(&ServiceConfig {
+                    run_dir: Some(dir.path().to_owned()),
+                    exe_path: Some(dir.path().join("never-spawn")),
+                    ..ServiceConfig::default()
+                })
+                .await
+                .expect_err("upgrade")
+            } else {
+                stop_daemon(dir.path()).await.expect_err("stop")
+            };
+            assert!(matches!(err, ServiceError::Protocol(msg) if msg.contains(&expected)));
+            assert_eq!(read_daemon_file(dir.path()).expect("read"), Some(info));
+            server.await.expect("join");
+        }
     }
 
     #[tokio::test]
