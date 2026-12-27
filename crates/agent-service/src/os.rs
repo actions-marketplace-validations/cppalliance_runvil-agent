@@ -145,12 +145,12 @@ pub async fn uninstall_service(dir: &Path) -> Result<bool, ServiceError> {
 }
 
 /// Inspects OS service registration and probes any live daemon in `config`'s
-/// runtime directory.
+/// runtime directory. Registration and definition path checks are best effort.
 ///
 /// # Errors
 ///
-/// Returns [`ServiceError::Io`] if querying `daemon.json` or inspecting the OS
-/// service registration fails with an I/O error.
+/// Propagates discovery file errors and inconclusive health probes from
+/// [`read_live_daemon`].
 pub async fn service_status(config: &ServiceConfig) -> Result<ServiceStatus, ServiceError> {
     let dir = config.effective_run_dir();
     let live = read_live_daemon(&dir).await?;
@@ -198,16 +198,6 @@ pub async fn service_status(config: &ServiceConfig) -> Result<ServiceStatus, Ser
 pub fn cursor_http_mcp_snippet(port: u16) -> String {
     format!(
         "{{\n  \"mcpServers\": {{\n    \"runvil\": {{\n      \"url\": \"http://127.0.0.1:{port}/mcp\"\n    }}\n  }}\n}}"
-    )
-}
-
-/// Returns a compact JSON snippet for Cursor's `.cursor/mcp.json` configuring
-/// both the loopback HTTP MCP URL (`http://127.0.0.1:<port>/mcp`) and the
-/// `stdio` fallback (`runvil mcp`).
-#[must_use]
-pub fn cursor_mcp_snippet(port: u16) -> String {
-    format!(
-        "{{\n  \"mcpServers\": {{\n    \"runvil\": {{\n      \"url\": \"http://127.0.0.1:{port}/mcp\"\n    }},\n    \"runvil-stdio\": {{\n      \"command\": \"runvil\",\n      \"args\": [\"mcp\"]\n    }}\n  }}\n}}"
     )
 }
 
@@ -500,8 +490,9 @@ async fn uninstall_platform_service(dir: &Path) -> Result<bool, ServiceError> {
     let stopped = crate::lifecycle::stop_daemon(dir).await?;
     let mut removed = false;
 
-    let query = run_raw_command("schtasks", &["/Query", "/TN", WINDOWS_TASK_NAME]).await;
-    if query.is_ok_and(|out| out.status.success()) {
+    // A named query returns an error both for an absent task and a failed query.
+    let query = run_checked_command("schtasks", &["/Query", "/FO", "CSV", "/NH"]).await?;
+    if has_windows_task(&query.stdout) {
         run_checked_command("schtasks", &["/Delete", "/TN", WINDOWS_TASK_NAME, "/F"]).await?;
         removed = true;
     }
@@ -514,6 +505,15 @@ async fn uninstall_platform_service(dir: &Path) -> Result<bool, ServiceError> {
     }
 
     Ok(stopped || removed)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn has_windows_task(output: &[u8]) -> bool {
+    let name = format!("\"\\{WINDOWS_TASK_NAME}\"");
+    String::from_utf8_lossy(output).lines().any(|line| {
+        line.split_once(',')
+            .is_some_and(|(task, _)| task.eq_ignore_ascii_case(&name))
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -549,28 +549,21 @@ async fn install_platform_service(
 
 #[cfg(target_os = "macos")]
 async fn uninstall_platform_service(dir: &Path) -> Result<bool, ServiceError> {
+    let plist_path = macos_plist_path()?;
     let stopped = crate::lifecycle::stop_daemon(dir).await?;
-    let mut removed = false;
-
-    if let Ok(uid) = current_unix_uid().await {
-        let target = format!("gui/{uid}/{MACOS_SERVICE_LABEL}");
-        if run_raw_command("launchctl", &["bootout", &target])
-            .await
-            .is_ok_and(|out| out.status.success())
-        {
-            removed = true;
-        }
+    if !plist_path.try_exists()? {
+        return Ok(stopped);
     }
 
-    if let Ok(plist_path) = macos_plist_path() {
-        match std::fs::remove_file(&plist_path) {
-            Ok(()) => removed = true,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(ServiceError::Io(err)),
-        }
+    let uid = current_unix_uid().await?;
+    let target = format!("gui/{uid}/{MACOS_SERVICE_LABEL}");
+    run_checked_command("launchctl", &["bootout", &target]).await?;
+    match std::fs::remove_file(&plist_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(ServiceError::Io(err)),
     }
-
-    Ok(stopped || removed)
+    Ok(true)
 }
 
 #[cfg(target_os = "macos")]
@@ -627,29 +620,24 @@ async fn install_platform_service(
 
 #[cfg(target_os = "linux")]
 async fn uninstall_platform_service(dir: &Path) -> Result<bool, ServiceError> {
+    let unit_path = linux_unit_path()?;
     let stopped = crate::lifecycle::stop_daemon(dir).await?;
-    let mut removed = false;
+    if !unit_path.try_exists()? {
+        return Ok(stopped);
+    }
 
-    if run_raw_command(
+    run_checked_command(
         "systemctl",
         &["--user", "disable", "--now", LINUX_UNIT_NAME],
     )
-    .await
-    .is_ok_and(|out| out.status.success())
-    {
-        removed = true;
+    .await?;
+    match std::fs::remove_file(&unit_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(ServiceError::Io(err)),
     }
-
-    if let Ok(unit_path) = linux_unit_path() {
-        match std::fs::remove_file(&unit_path) {
-            Ok(()) => removed = true,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(ServiceError::Io(err)),
-        }
-    }
-
-    let _ = run_raw_command("systemctl", &["--user", "daemon-reload"]).await;
-    Ok(stopped || removed)
+    run_checked_command("systemctl", &["--user", "daemon-reload"]).await?;
+    Ok(true)
 }
 
 #[cfg(target_os = "linux")]
@@ -866,15 +854,53 @@ mod tests {
     }
 
     #[test]
-    fn cursor_mcp_snippet_is_valid_json_with_http_and_stdio_entries() {
-        let snippet = cursor_mcp_snippet(8190);
-        let parsed: serde_json::Value =
-            serde_json::from_str(&snippet).expect("snippet must be valid JSON");
-        assert_eq!(
-            parsed["mcpServers"]["runvil"]["url"],
-            "http://127.0.0.1:8190/mcp"
-        );
-        assert_eq!(parsed["mcpServers"]["runvil-stdio"]["command"], "runvil");
-        assert_eq!(parsed["mcpServers"]["runvil-stdio"]["args"][0], "mcp");
+    fn windows_task_query_matches_only_the_root_task() {
+        assert!(has_windows_task(
+            b"\"\\RunvilAgentServe\",\"N/A\",\"Ready\"\r\n"
+        ));
+        assert!(!has_windows_task(
+            b"\"\\Other\\RunvilAgentServe\",\"N/A\",\"Ready\"\r\n"
+        ));
+        assert!(!has_windows_task(b""));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn unix_uninstall_checks_home_and_preserves_failed_definitions() {
+        const CHILD: &str = "RUNVIL_UNINSTALL_FIXTURE";
+        let dir = tempfile::tempdir().expect("tempdir");
+        if std::env::var_os(CHILD).is_none() {
+            for with_home in [false, true] {
+                let mut cmd = std::process::Command::new(std::env::current_exe().expect("exe"));
+                cmd.arg("unix_uninstall_checks_home_and_preserves_failed_definitions")
+                    .env(CHILD, "1")
+                    .env("PATH", dir.path())
+                    .env_remove("HOME");
+                if with_home {
+                    cmd.env("HOME", dir.path());
+                }
+                assert!(cmd.status().expect("spawn test").success());
+            }
+            return;
+        }
+        if std::env::var_os("HOME").is_none() {
+            assert!(matches!(
+                uninstall_service(dir.path()).await,
+                Err(ServiceError::Io(_))
+            ));
+            return;
+        }
+        assert!(!uninstall_service(dir.path()).await.expect("absent"));
+        #[cfg(target_os = "linux")]
+        let path = linux_unit_path().expect("unit");
+        #[cfg(target_os = "macos")]
+        let path = macos_plist_path().expect("plist");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create");
+        std::fs::write(&path, "fixture").expect("write");
+        assert!(matches!(
+            uninstall_service(dir.path()).await,
+            Err(ServiceError::ServiceCommandFailed(_))
+        ));
+        assert!(path.exists());
     }
 }

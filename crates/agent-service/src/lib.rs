@@ -34,7 +34,6 @@ pub use crate::lifecycle::read_live_daemon;
 pub use crate::lifecycle::stop_daemon;
 pub use crate::os::ServiceStatus;
 pub use crate::os::cursor_http_mcp_snippet;
-pub use crate::os::cursor_mcp_snippet;
 pub use crate::os::install_service;
 pub use crate::os::service_status;
 pub use crate::os::uninstall_service;

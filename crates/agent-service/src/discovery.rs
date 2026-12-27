@@ -49,7 +49,7 @@ pub struct ServiceConfig {
 impl Default for ServiceConfig {
     fn default() -> Self {
         Self {
-            port: Self::default_port(),
+            port: default_port(),
             idle_timeout_secs: Some(DEFAULT_IDLE_TIMEOUT_SECS),
             search_rps: None,
             no_keyring: false,
@@ -84,21 +84,14 @@ impl ServiceConfig {
     }
 
     /// Returns the configured loopback port, resolving `0` via
-    /// [`Self::default_port`].
+    /// [`default_port`].
     #[must_use]
     pub fn effective_port(&self) -> u16 {
         if self.port == 0 {
-            Self::default_port()
+            default_port()
         } else {
             self.port
         }
-    }
-
-    /// Returns the default daemon port from `RUNVIL_SERVE_PORT` when set to a
-    /// valid non-zero `u16`, otherwise [`DEFAULT_PORT`] (`8190`).
-    #[must_use]
-    pub fn default_port() -> u16 {
-        default_port()
     }
 
     pub(crate) fn effective_run_dir(&self) -> PathBuf {
@@ -501,7 +494,7 @@ mod tests {
             run_dir: None,
             exe_path: None,
         };
-        assert_eq!(cfg.effective_port(), ServiceConfig::default_port());
+        assert_eq!(cfg.effective_port(), default_port());
 
         let args = build_serve_args(&ServiceConfig { port: 8201, ..cfg });
         assert_eq!(
