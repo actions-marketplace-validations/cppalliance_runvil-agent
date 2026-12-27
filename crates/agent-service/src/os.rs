@@ -596,7 +596,16 @@ async fn install_platform_service(
 async fn uninstall_platform_service() -> Result<bool, ServiceError> {
     let uid = current_unix_uid().await?;
     let target = format!("gui/{uid}/{MACOS_SERVICE_LABEL}");
-    run_checked_command("launchctl", &["bootout", &target]).await?;
+    if let Err(error) = run_checked_command("launchctl", &["bootout", &target]).await {
+        // A previous bootout can leave the plist behind. Only a confirmed
+        // missing service allows cleanup after a failed removal command.
+        const SERVICE_NOT_FOUND: i32 = 113;
+        let probe = run_raw_command("launchctl", &["print", &target]).await;
+        if probe.is_ok_and(|out| out.status.code() == Some(SERVICE_NOT_FOUND)) {
+            return Ok(false);
+        }
+        return Err(error);
+    }
     Ok(true)
 }
 
@@ -1007,5 +1016,31 @@ mod tests {
             Err(ServiceError::ServiceCommandFailed(_))
         ));
         assert!(path.exists());
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let home = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
+            let tool = |name: &str, script: &str| {
+                let file = home.join(name);
+                std::fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+            };
+            tool("id", "echo 501");
+            for code in [0, 1, 113] {
+                tool(
+                    "launchctl",
+                    &format!("if [ \"$1\" = print ]; then exit {code}; fi\nexit 5"),
+                );
+                let result = uninstall_service(dir.path()).await;
+                if code == 113 {
+                    assert!(result.expect("removed leftover plist"));
+                    assert!(!path.exists());
+                } else {
+                    assert!(matches!(result, Err(ServiceError::ServiceCommandFailed(_))));
+                    assert!(path.exists());
+                }
+            }
+        }
     }
 }
