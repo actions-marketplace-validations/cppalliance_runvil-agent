@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   fmt:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, runvil]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -22,7 +22,7 @@ jobs:
         run: cargo fmt --all --check
 
   clippy:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, runvil]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -35,11 +35,18 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
   test:
+    name: test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          - os: ubuntu-latest
+            runner: [self-hosted, Linux, X64, runvil]
+          - os: windows-latest
+            runner: [self-hosted, Windows, X64, runvil]
+          - os: macos-latest
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -59,35 +66,42 @@ jobs:
           fi
 
   installer-smoke:
+    name: installer-smoke (${{ matrix.target }}, ${{ matrix.os }}, ${{ matrix.ext }}, ${{ matrix.bin }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
+            runner: [self-hosted, Linux, X64, runvil]
             ext: tar.gz
             bin: runvil
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
+            runner: ubuntu-24.04-arm
             ext: tar.gz
             bin: runvil
           - target: aarch64-apple-darwin
             os: macos-latest
+            runner: macos-latest
             ext: tar.gz
             bin: runvil
           - target: x86_64-apple-darwin
             os: macos-15-intel
+            runner: macos-15-intel
             ext: tar.gz
             bin: runvil
           - target: x86_64-pc-windows-msvc
             os: windows-latest
+            runner: [self-hosted, Windows, X64, runvil]
             ext: zip
             bin: runvil.exe
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
+            runner: windows-11-arm
             ext: zip
             bin: runvil.exe
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -199,7 +213,7 @@ jobs:
           "$py" .github/scripts/test-distribution.py stop-server
 
   msrv:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, runvil]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -212,7 +226,7 @@ jobs:
         run: cargo check --locked --workspace --all-targets --all-features
 
   docs:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, runvil]
     env:
       RUSTDOCFLAGS: -D warnings
     steps:
@@ -223,7 +237,7 @@ jobs:
         run: cargo doc --locked --workspace --no-deps --all-features --document-private-items
 
   supply-chain:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, runvil]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -254,7 +268,7 @@ jobs:
           fi
 
   ci-green:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, runvil]
     needs: [fmt, clippy, test, installer-smoke, msrv, docs, supply-chain]
     if: always()
     steps:
