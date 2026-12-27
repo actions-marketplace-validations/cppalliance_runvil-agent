@@ -49,6 +49,13 @@ fn daemon_tree_matches_the_catalog_in_both_directions() {
                 .find(|arg| arg.get_id() == option.name)
                 .unwrap();
             assert_eq!(arg.is_required_set(), option.required);
+            assert_eq!(
+                arg.get_long().is_none(),
+                option.is_shell_positional(),
+                "{}.{}",
+                op.name,
+                option.name
+            );
             if let Some(long) = arg.get_long() {
                 assert_eq!(long, option.name.replace('_', "-"));
             }

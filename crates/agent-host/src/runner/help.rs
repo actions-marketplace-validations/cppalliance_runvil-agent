@@ -6,7 +6,7 @@ use runvil::{HelpScope, PluginSet};
 use runvil_types::{Error, ErrorCode, ErrorFact, with_fact};
 use serde_json::Value;
 
-use crate::{Operation, OptionKind, operation, operations};
+use crate::{Operation, OperationOption, OptionKind, operation, operations};
 
 #[cfg(test)]
 mod tests;
@@ -315,7 +315,7 @@ fn reference(out: &mut String, op: &Operation) {
     }
     out.push_str("\n## Daemon arguments (CLI / MCP)\n\n");
     for opt in &op.options {
-        let cli = cli_argument(op.name, opt.name);
+        let cli = cli_argument(opt);
         let required = if opt.required { " (required)" } else { "" };
         let _ = write!(out, "- `{cli}` / `{}`{required}: {}", opt.name, opt.help);
         match opt.kind {
@@ -339,12 +339,13 @@ fn reference(out: &mut String, op: &Operation) {
     }
 }
 
-fn cli_argument(verb: &str, name: &str) -> String {
-    match (verb, name) {
-        (_, "run_id" | "job_id" | "directory" | "prompt")
-        | ("get-workspace" | "close", "workspace_id") => name.to_ascii_uppercase(),
-        ("doc", "topics") => "TOPIC...".into(),
-        _ => format!("--{}", name.replace('_', "-")),
+fn cli_argument(option: &OperationOption) -> String {
+    if !option.is_shell_positional() {
+        format!("--{}", option.name.replace('_', "-"))
+    } else if option.name == "topics" {
+        "TOPIC...".into()
+    } else {
+        option.name.to_ascii_uppercase()
     }
 }
 

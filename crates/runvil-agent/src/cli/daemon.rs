@@ -74,10 +74,7 @@ fn argument(option: &OperationOption) -> Arg {
         .help(option.help)
         .required(option.required)
         .value_name(name.to_ascii_uppercase());
-    let positional = matches!(
-        name,
-        "prompt" | "run_id" | "directory" | "job_id" | "topics"
-    ) || (name == "workspace_id" && option.required);
+    let positional = option.is_shell_positional();
     if !positional {
         arg = arg.long(name.replace('_', "-"));
     }

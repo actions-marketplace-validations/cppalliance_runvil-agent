@@ -142,6 +142,22 @@ fn exact_pack_and_tool_names_win_and_core_keeps_deduplicating() {
 }
 
 #[test]
+fn daemon_reference_distinguishes_handles_from_optional_selectors() {
+    for (verb, name, expected) in [
+        ("close", "workspace_id", "WORKSPACE_ID"),
+        ("get-workspace", "workspace_id", "WORKSPACE_ID"),
+        ("run", "workspace_id", "--workspace-id"),
+        ("run", "prompt", "PROMPT"),
+        ("doc", "topics", "TOPIC..."),
+        ("get-job", "job_id", "JOB_ID"),
+        ("get-job", "retry_key", "--retry-key"),
+    ] {
+        let option = operation(verb).unwrap().option(name).unwrap();
+        assert_eq!(super::cli_argument(option), expected, "{verb}.{name}");
+    }
+}
+
+#[test]
 fn tool_examples_match_the_catalog() {
     let (set, _) = PluginSet::builder().build();
     let manual = docs(&set, &["all"]);

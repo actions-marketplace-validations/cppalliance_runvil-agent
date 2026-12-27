@@ -127,6 +127,16 @@ pub enum OptionKind {
 }
 
 impl OperationOption {
+    /// Whether the daemon CLI takes this argument by position. An optional
+    /// workspace handle is a flag so it cannot displace the prompt name.
+    #[must_use]
+    pub fn is_shell_positional(&self) -> bool {
+        matches!(
+            self.name,
+            "prompt" | "run_id" | "directory" | "job_id" | "topics"
+        ) || (self.name == "workspace_id" && self.required)
+    }
+
     /// Read defaults after validation, only for active selectors. For example,
     /// a section occurrence has meaning only with a section cutoff.
     #[must_use]
