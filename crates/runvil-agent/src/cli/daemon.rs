@@ -243,7 +243,6 @@ fn resolve_paths(values: &mut Map<String, Value>) -> Result<(), String> {
     let workspace = values.contains_key("workspace") || values.contains_key("workspace_id");
     for (name, value) in values {
         match name.as_str() {
-            "workdir" => {}
             "prompt" if workspace => {}
             "journal" if value.as_str() == Some(":memory:") => {}
             "workspace" | "directory" => absolute(value, None)?,
