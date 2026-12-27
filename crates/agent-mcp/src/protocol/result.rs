@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use agent_host::{DISPLAY_VERSION, Operation, Redactor};
+use agent_host::{Operation, Redactor};
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotations};
 use serde_json::{Value, json};
 
@@ -13,15 +13,10 @@ pub(super) fn definition(op: &Operation) -> Tool {
         .destructive(op.destructive)
         .idempotent(op.idempotent)
         .open_world(op.open_world);
-    let description = if op.name == "doc" {
-        format!("Runvil {DISPLAY_VERSION}. {}", op.description)
-    } else {
-        op.description.to_owned()
-    };
     let Value::Object(input) = op.input_schema() else {
         unreachable!("the catalog builds object schemas")
     };
-    Tool::new(op.tool_name(), description, input)
+    Tool::new(op.tool_name(), op.description, input)
         .with_title(op.title)
         .with_annotations(hints)
         .with_raw_output_schema(Arc::new(output_schema(op.name)))

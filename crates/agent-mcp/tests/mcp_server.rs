@@ -373,6 +373,8 @@ async fn protocol_negotiation_and_http_harness_quirks() {
         .await
         .expect("json");
     assert_eq!(health["status"], "ok");
+    assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(health["built_at"], agent_host::BUILT_AT);
     assert_eq!(health["active_jobs"], 0);
 
     let retired = client
@@ -384,11 +386,19 @@ async fn protocol_negotiation_and_http_harness_quirks() {
     assert_eq!(retired.status(), reqwest::StatusCode::NOT_FOUND);
 
     let (sid, init) = init_session(&client, &handle).await;
+    assert_eq!(
+        init["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
     let instructions = init["result"]["instructions"]
         .as_str()
         .expect("instructions");
     assert!(instructions.len() < 1_500);
     assert!(instructions.contains("runvil_get_job"));
+    assert!(!instructions.contains(agent_host::BUILT_AT));
+    if let Some(commit) = agent_host::BUILD_COMMIT {
+        assert!(!instructions.contains(commit));
+    }
     for path in ["/mcp", "/mcp/"] {
         let url = format!("{}{path}", handle.base_url());
         let modern = client
@@ -433,6 +443,11 @@ async fn protocol_negotiation_and_http_harness_quirks() {
     )
     .await;
     assert_eq!(disc["resultType"], "complete");
+    assert_eq!(
+        disc["_meta"]["io.modelcontextprotocol/serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(disc["instructions"], instructions);
     assert!(
         disc["supportedVersions"]
             .as_array()

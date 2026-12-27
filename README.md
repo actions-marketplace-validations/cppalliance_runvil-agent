@@ -75,7 +75,7 @@ runvil doc workspaces                   # Run a directory of prompts
 runvil daemon doc jobs                  # Recovery on the connected daemon
 ```
 
-The daemon serves its own embedded help. Compare `serverInfo.version` with `runvil --version` if the CLI differs. Exact Pack and tool names keep their meanings. Use `agent/replay` to select the command when a Pack owns its name.
+The daemon serves its own embedded help. `serverInfo.version` reports the SemVer version; compare it with `runvil --version` (or `/health` for `built_at` and `build_id`) if the CLI differs. Exact Pack and tool names keep their meanings. Use `agent/replay` to select the command when a Pack owns its name.
 
 ## Hello World
 

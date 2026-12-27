@@ -396,10 +396,13 @@ fn stdio_bridge_autostarts_single_daemon_reuses_it_and_stops_cleanly() {
     assert_eq!(tools.len(), agent_host::operations().len());
     for (tool, op) in tools.iter().zip(agent_host::operations()) {
         assert_eq!(tool["name"], op.tool_name());
+        assert_eq!(tool["description"], op.description, "{}", op.name);
         assert_eq!(tool["inputSchema"], op.input_schema(), "{}", op.name);
     }
-    let version = agent_host::DISPLAY_VERSION;
-    assert_eq!(r1["result"]["serverInfo"]["version"], version);
+    assert_eq!(
+        r1["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
     let doc = tools
         .iter()
         .find(|tool| tool["name"] == "runvil_doc")

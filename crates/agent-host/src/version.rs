@@ -19,7 +19,7 @@ pub const BUILD_COMMIT: Option<&str> = {
     }
 };
 
-/// Version displayed in CLI and MCP discovery.
+/// Version displayed in CLI output.
 pub const DISPLAY_VERSION: &str = env!("RUNVIL_DISPLAY_VERSION");
 
 #[cfg(test)]

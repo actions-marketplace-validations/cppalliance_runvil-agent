@@ -5,7 +5,7 @@ mod result;
 use std::future::ready;
 use std::sync::LazyLock;
 
-use agent_host::{DISPLAY_VERSION, Operation, operations};
+use agent_host::{Operation, operations};
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CancelTaskParams, DiscoverResult,
     GetTaskParams, GetTaskResult, Implementation, InitializeRequestParams, InitializeResult,
@@ -94,9 +94,13 @@ impl ServerHandler for Handler {
             .build();
         ServerConfig::new(capabilities)
             .with_server_info(
-                Implementation::new("runvil", DISPLAY_VERSION).with_title("Runvil Prompt Daemon"),
+                Implementation::new("runvil", env!("CARGO_PKG_VERSION"))
+                    .with_title("Runvil Prompt Daemon"),
             )
-            .with_instructions(format!("Runvil {DISPLAY_VERSION}. {INSTRUCTIONS}"))
+            .with_instructions(format!(
+                "Runvil {}. {INSTRUCTIONS}",
+                env!("CARGO_PKG_VERSION")
+            ))
     }
 
     fn initialize(
