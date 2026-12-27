@@ -119,7 +119,7 @@ pub async fn ensure_running(config: &ServiceConfig) -> Result<DaemonInfo, Servic
     }
 
     let mut child = spawn_detached_daemon(config, &dir)?;
-    wait_for_daemon_ready(&dir, config.effective_port(), &mut child).await
+    wait_for_daemon_ready(&dir, config.port, &mut child).await
 }
 
 /// Gracefully stops the daemon recorded in `dir/daemon.json`, waiting up to 3
@@ -369,13 +369,22 @@ async fn wait_for_daemon_ready(
             )));
         }
         if Instant::now() >= deadline {
-            return Err(ServiceError::Timeout(format!(
-                "daemon on 127.0.0.1:{port} did not become healthy within {}s",
-                STARTUP_WAIT_TIMEOUT.as_secs()
-            )));
+            return Err(startup_timeout(port));
         }
         tokio::time::sleep(STARTUP_POLL_INTERVAL).await;
     }
+}
+
+fn startup_timeout(port: u16) -> ServiceError {
+    let address = if port == 0 {
+        "an ephemeral loopback port".to_owned()
+    } else {
+        format!("127.0.0.1:{port}")
+    };
+    ServiceError::Timeout(format!(
+        "daemon on {address} did not become healthy within {}s",
+        STARTUP_WAIT_TIMEOUT.as_secs()
+    ))
 }
 
 pub(crate) struct DaemonLock {
@@ -848,6 +857,16 @@ mod tests {
             assert_eq!(reused, info);
             server.await.expect("server join");
         }
+    }
+
+    #[test]
+    fn startup_timeout_describes_the_requested_port() {
+        assert!(
+            startup_timeout(0)
+                .to_string()
+                .contains("an ephemeral loopback port")
+        );
+        assert!(startup_timeout(8201).to_string().contains("127.0.0.1:8201"));
     }
 
     #[test]

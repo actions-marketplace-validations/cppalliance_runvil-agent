@@ -95,9 +95,7 @@ pub async fn install_service(config: &ServiceConfig) -> Result<ServiceStatus, Se
     let platform = ServicePlatform::from_os(std::env::consts::OS)
         .ok_or_else(|| ServiceError::UnsupportedPlatform(std::env::consts::OS.to_owned()))?;
 
-    let mut service_cfg = config.clone();
-    service_cfg.idle_timeout_secs = None;
-
+    let service_cfg = persistent_config(config);
     let exe = service_cfg.resolve_exe_path()?;
     let args = build_serve_args(&service_cfg);
     let manifest = render_manifest(platform, &exe, &args, service_cfg.run_dir.as_deref());
@@ -113,6 +111,14 @@ pub async fn install_service(config: &ServiceConfig) -> Result<ServiceStatus, Se
     }
 
     service_status(&service_cfg).await
+}
+
+fn persistent_config(config: &ServiceConfig) -> ServiceConfig {
+    ServiceConfig {
+        port: config.effective_port(),
+        idle_timeout_secs: None,
+        ..config.clone()
+    }
 }
 
 /// Stops the running daemon and removes the user-level OS service registration.
@@ -712,6 +718,25 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn persistent_launch_and_manifest_share_a_fixed_port() {
+        use crate::discovery::{build_daemon_spawn_args, default_port};
+
+        let transient = ServiceConfig {
+            port: 0,
+            ..ServiceConfig::default()
+        };
+        assert_eq!(build_daemon_spawn_args(&transient)[2], "0");
+        let service = persistent_config(&transient);
+        assert_eq!(service.port, default_port());
+        assert_ne!(service.port, 0);
+        let args = build_serve_args(&service);
+        assert_eq!(args, build_daemon_spawn_args(&service));
+        assert_eq!(args, ["serve", "--port", &service.port.to_string()]);
+        let xml = render_windows_task_xml(Path::new("runvil.exe"), &args, None);
+        assert!(xml.contains(&format!("serve --port {}</Arguments>", service.port)));
+    }
 
     #[test]
     fn renders_windows_task_scheduler_xml() {

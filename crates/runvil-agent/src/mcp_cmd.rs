@@ -54,7 +54,7 @@ pub(crate) async fn execute_service(args: ServiceArgs) -> Result<String, Diagnos
     };
 
     match args.action {
-        ServiceAction::Install => run_service_install(&cfg, port, args.json).await,
+        ServiceAction::Install => run_service_install(&cfg, args.json).await,
         ServiceAction::Uninstall => run_service_uninstall(args.json).await,
         ServiceAction::Status => run_service_status(&cfg, args.json).await,
         ServiceAction::Start => run_service_start(&cfg, args.json).await,
@@ -62,11 +62,7 @@ pub(crate) async fn execute_service(args: ServiceArgs) -> Result<String, Diagnos
     }
 }
 
-async fn run_service_install(
-    cfg: &ServiceConfig,
-    port: u16,
-    as_json: bool,
-) -> Result<String, Diagnostic> {
+async fn run_service_install(cfg: &ServiceConfig, as_json: bool) -> Result<String, Diagnostic> {
     let status = install_service(cfg)
         .await
         .map_err(|err| map_service_error(&err))?;
@@ -90,7 +86,10 @@ async fn run_service_install(
         out,
         "\nAdd to `.cursor/mcp.json` (or Claude Code / Codex config):"
     );
-    let snippet_port = status.daemon.as_ref().map_or(port, |d| d.port);
+    let snippet_port = status
+        .daemon
+        .as_ref()
+        .map_or_else(|| cfg.effective_port(), |d| d.port);
     let _ = writeln!(out, "{}", cursor_http_mcp_snippet(snippet_port));
     let _ = writeln!(
         out,

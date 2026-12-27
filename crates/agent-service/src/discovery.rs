@@ -29,7 +29,8 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Runvil daemon.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServiceConfig {
-    /// Loopback TCP port (`0` falls back to [`default_port`]).
+    /// Loopback TCP port. Zero requests an ephemeral port for a new transient
+    /// daemon. Persistent service installs use [`default_port`] for zero.
     pub port: u16,
     /// Idle shutdown timeout in seconds passed when auto-starting via
     /// [`crate::ensure_running`]. Defaults to `Some(1800)`.
@@ -83,8 +84,7 @@ impl ServiceConfig {
         Ok(())
     }
 
-    /// Returns the configured loopback port, resolving `0` via
-    /// [`default_port`].
+    /// Returns the persistent service port, resolving zero via [`default_port`].
     #[must_use]
     pub fn effective_port(&self) -> u16 {
         if self.port == 0 {
