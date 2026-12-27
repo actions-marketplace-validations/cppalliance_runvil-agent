@@ -11,6 +11,24 @@ fn has_pack(set: &runvil::PluginSet, name: &str) -> bool {
     set.packs().any(|pack| *pack.fqn == *name)
 }
 
+#[test]
+fn both_plugin_sets_only_mark_opted_in_builtins_stateless() {
+    let selection = Selection::new(Vec::new(), true).unwrap();
+    let installed = selection.install(serde_json::Map::new()).unwrap();
+    let selected = PluginSets::default().select(&selection).unwrap();
+    for (approved, started) in [(&installed, true), (&selected, false)] {
+        let plugins = approved.set.plugins();
+        let stateless: BTreeSet<_> = approved
+            .stateless_slots
+            .iter()
+            .map(|&slot| plugins[slot].name())
+            .collect();
+        assert_eq!(stateless, BTreeSet::from(["std", "web", "urls", "lexical"]));
+        assert_eq!(plugins.iter().any(|p| p.name() == "mcp"), started);
+        assert!(plugins.iter().any(|p| p.name() == "rag"));
+    }
+}
+
 #[tokio::test]
 async fn replay_refuses_a_shadowing_file_even_with_the_shipped_name_and_version() {
     use crate::{JournalOptions, PluginOptions, ReplaySpec, RunOutcome, RunRequest};
@@ -104,7 +122,7 @@ impl runvil_plugin_sdk::Plugin for OtherWeb {
 }
 
 #[test]
-fn rejected_check_and_help_keep_loads_without_pinning_any_versions() {
+fn rejected_selections_keep_loads_without_pinning_any_versions() {
     let app = SharedRuntime::new();
     let file = DiscoveredPluginFile {
         path: PathBuf::from("different-version"),
@@ -130,7 +148,7 @@ fn rejected_check_and_help_keep_loads_without_pinning_any_versions() {
     assert_eq!(errors[0].code, ErrorCode::PluginLoadFailed);
     assert!(errors[0].message.contains("123.0.0"));
     assert!(errors[0].message.contains("linked"));
-    assert!(app.plugins.select(&mixed, true).is_err());
+    assert!(app.plugins.select(&mixed).is_err());
     assert!(app.plugins.versions.lock().unwrap().is_empty());
 
     let clean = Selection {
@@ -140,9 +158,9 @@ fn rejected_check_and_help_keep_loads_without_pinning_any_versions() {
     let other = app.open_host_scope();
     let (_, approved) = other.host_for(&clean).unwrap();
     assert_eq!(approved.active.len(), 5);
-    let help = app.plugins.select(&clean, true).unwrap();
     assert!(
-        help.set
+        approved
+            .set
             .help(&[runvil::HelpScope::from("web/search")])
             .unwrap()
             .contains("web/search")
@@ -152,7 +170,7 @@ fn rejected_check_and_help_keep_loads_without_pinning_any_versions() {
         files: vec![file],
         load_builtins: false,
     };
-    let Err(errors) = app.plugins.select(&only, false) else {
+    let Err(errors) = app.plugins.select(&only) else {
         panic!("expected previously approved version to win")
     };
     assert_eq!(errors[0].facts[&ErrorFact::Path], "different-version");
@@ -190,7 +208,7 @@ fn closed_scope_and_failed_registration_cannot_publish_versions() {
         files: vec![file.clone(), file],
         load_builtins: false,
     };
-    assert!(app.plugins.select(&duplicate, false).is_err());
+    assert!(app.plugins.select(&duplicate).is_err());
     assert!(app.plugins.versions.lock().unwrap().is_empty());
     assert!(app.host_for(&clean).is_ok());
 }
@@ -226,16 +244,11 @@ fn concurrent_first_load_runs_once_and_outlives_hosts() {
         files: Vec::new(),
         load_builtins: true,
     };
-    let docs = sets.select(&selection, true).unwrap();
-    let run = sets.select(&selection, false).unwrap();
-    assert!(Arc::ptr_eq(
-        &docs.set.plugins()[0],
-        &weak.upgrade().unwrap()
-    ));
-    assert!(Arc::ptr_eq(&run.set.plugins()[0], &docs.set.plugins()[0]));
-    assert!(has_pack(&docs.set, "runvil/cli"));
+    let run = sets.select(&selection).unwrap();
+    assert!(Arc::ptr_eq(&run.set.plugins()[0], &weak.upgrade().unwrap()));
+    assert!(Arc::ptr_eq(&run, &sets.select(&selection).unwrap()));
     assert!(!has_pack(&run.set, "runvil/cli"));
-    drop((docs, run));
+    drop(run);
     assert!(weak.upgrade().is_some());
     drop(sets);
     assert!(weak.upgrade().is_none());
@@ -291,7 +304,7 @@ fn canonical_aliases_preserve_allowlist_and_shadow_policy() {
     };
     let explicit = file(PluginTier::ExplicitFile);
     let only = Selection::new(vec![explicit.clone()], false).unwrap();
-    assert!(sets.select(&only, false).is_err());
+    assert!(sets.select(&only).is_err());
     // Seed a library slot with a real linked plugin to exercise registration
     // after a failed file load. Both cache layers must permit a retry.
     sets.load(&Identity::Library(path.canonicalize().unwrap()), || {
@@ -299,9 +312,9 @@ fn canonical_aliases_preserve_allowlist_and_shadow_policy() {
     })
     .unwrap();
     let all = Selection::new(vec![file(PluginTier::PromptDir)], true).unwrap();
-    let full = sets.select(&all, false).unwrap();
+    let full = sets.select(&all).unwrap();
     assert_eq!(full.active.len(), 5);
-    let approved = sets.select(&only, false).unwrap();
+    let approved = sets.select(&only).unwrap();
     assert_eq!(approved.active.len(), 1);
     assert!(!has_pack(&approved.set, "runvil/web"));
     assert!(Arc::ptr_eq(
@@ -309,9 +322,9 @@ fn canonical_aliases_preserve_allowlist_and_shadow_policy() {
         &full.set.plugins()[0]
     ));
     let lower = Selection::new(vec![explicit.clone(), file(PluginTier::CliDir)], false).unwrap();
-    let shadow = sets.select(&lower, false).unwrap();
+    let shadow = sets.select(&lower).unwrap();
     assert_eq!(shadow.active.len(), 1);
     assert!(shadow.warnings[0].contains("shadowed duplicate plugin"));
     let duplicate = Selection::new(vec![explicit.clone(), explicit], false).unwrap();
-    assert!(sets.select(&duplicate, false).is_err());
+    assert!(sets.select(&duplicate).is_err());
 }

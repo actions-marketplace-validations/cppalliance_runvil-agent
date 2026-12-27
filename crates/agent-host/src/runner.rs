@@ -22,17 +22,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use runvil::harness::{RunId, RunRecorder};
-use runvil::plugin::{Pack, PackInfo, ToolContext};
 use runvil::vfs::{RealBackend, VfsRef};
 use runvil::{Harness, Host, Prompt, RunControl, RunReport, RunSetup};
 use runvil_client::{Broker, BrokerPool};
 use runvil_journal::{
     BreakpointHit, Journal, JournalError, Launch, RecordObserver, Session, TokenTotals,
 };
-use runvil_types::{
-    BoxFuture, Error, ErrorCode, ErrorFact, ToolDescriptor, ToolOutput, make_failure_error,
-    with_fact,
-};
+use runvil_types::{Error, ErrorCode, ErrorFact, make_failure_error, with_fact};
 use serde_json::Value;
 
 use crate::args::{self, InputSource, OmittedArgsPolicy};
@@ -500,30 +496,6 @@ struct ExecEnv {
     jstate: JournalState,
     redactor: Redactor,
     hooks: SharedHooks,
-}
-
-const CLI_DOC_PACK: PackInfo = PackInfo::new("runvil/cli")
-    .description("Command-line flags, subcommands, roles, credentials, and debugging workflows")
-    .help(include_str!("../../../docs/cli.md"));
-
-#[derive(Debug)]
-struct CliDocPack;
-
-impl Pack for CliDocPack {
-    fn tools(&self) -> Vec<ToolDescriptor> {
-        Vec::new()
-    }
-
-    fn call<'a>(
-        &'a self,
-        _cx: ToolContext<'a>,
-        _args: Value,
-    ) -> BoxFuture<'a, Result<ToolOutput, Error>> {
-        Box::pin(async {
-            let message = "runvil/cli offers no tools";
-            Err(Error::new(ErrorCode::ToolBackend, message, message))
-        })
-    }
 }
 
 /// Renders Markdown documentation for `topics` (defaulting an empty slice to

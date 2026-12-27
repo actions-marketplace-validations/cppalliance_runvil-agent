@@ -8,16 +8,21 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use runvil::harness::{
     Plugin, PluginInfo, PluginReport, PluginSource, PromptSet, load_plugin, load_plugin_file,
 };
-use runvil::plugin::Pack;
 use runvil::{Host, PluginSet};
 use runvil_types::{Error, ErrorCode, ErrorFact, make_failure_error, with_fact};
 use serde_json::Value;
 
-use super::{CLI_DOC_PACK, CliDocPack, SharedRuntime};
+use super::SharedRuntime;
 use crate::plugins::DiscoveredPluginFile;
 
 #[cfg(test)]
 mod tests;
+
+const STATELESS_BUILTINS: &[&str] = &["std", "web", "urls", "lexical"];
+
+fn stateless_builtin(plugin: &Plugin) -> bool {
+    matches!(plugin.source(), PluginSource::Linked) && STATELESS_BUILTINS.contains(&plugin.name())
+}
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Selection {
@@ -48,15 +53,12 @@ impl Selection {
                 .with_plugin(runvil_plugin_sdk::entry::<rag_plugin::Rag>);
         }
         let (set, reports) = builder.build();
-        let (active, warnings) = inspect_reports(&reports, self, false)?;
+        let (active, warnings) = inspect_reports(&reports, self)?;
         let stateless_slots = set
             .plugins()
             .iter()
             .enumerate()
-            .filter(|(_, p)| {
-                matches!(p.source(), PluginSource::Linked)
-                    && matches!(p.name(), "std" | "web" | "urls" | "lexical")
-            })
+            .filter(|(_, plugin)| stateless_builtin(plugin))
             .map(|(slot, _)| slot)
             .collect();
         Ok(Arc::new(Approved {
@@ -162,8 +164,7 @@ fn cached<K: Ord + Clone, V, E: Clone>(
 pub(super) struct PluginSets {
     loads: Slots<Identity, Plugin, Error>,
     versions: Mutex<BTreeMap<String, Version>>,
-    // The CLI documentation Pack must never become executable.
-    selections: Slots<(Selection, bool), Approved, Vec<Error>>,
+    selections: Slots<Selection, Approved, Vec<Error>>,
 }
 
 // Plugin teardown can block or shut down a private runtime (notably Web).
@@ -201,8 +202,7 @@ impl PluginSets {
     ) -> Result<(), Vec<Error>> {
         let mut versions = self.versions.lock().unwrap_or_else(PoisonError::into_inner);
         let mut pending = BTreeMap::new();
-        // Each file and linked step contributes one Plugin. The native CLI
-        // documentation step contributes only a Pack.
+        // Each file and linked step contributes one Plugin.
         for (index, plugin) in reports.iter().flat_map(PluginReport::plugins).enumerate() {
             let name = plugin.name();
             let candidate = Version {
@@ -239,20 +239,9 @@ impl PluginSets {
         })
     }
 
-    pub(super) fn select(
-        &self,
-        selection: &Selection,
-        docs: bool,
-    ) -> Result<Arc<Approved>, Vec<Error>> {
-        cached(&self.selections, &(selection.clone(), docs), || {
+    pub(super) fn select(&self, selection: &Selection) -> Result<Arc<Approved>, Vec<Error>> {
+        cached(&self.selections, selection, || {
             let mut builder = PluginSet::builder();
-            if docs {
-                builder = builder.with_rust_plugin(|registry| {
-                    registry.insert(CLI_DOC_PACK, |_: &runvil_types::PackId| {
-                        Ok(Arc::new(CliDocPack) as Arc<dyn Pack>)
-                    })
-                });
-            }
             let mut loads: Vec<_> = selection
                 .files
                 .iter()
@@ -282,20 +271,17 @@ impl PluginSets {
                 return Err(failures);
             }
             let (set, reports) = builder.build();
-            let (active, warnings) = inspect_reports(&reports, selection, docs)?;
+            let (active, warnings) = inspect_reports(&reports, selection)?;
             self.approve_versions(&reports, selection)?;
-            // The four stateless linked implementations opt in. RAG restores
-            // state separately through the replay observer. The set
-            // deduplicates handles, so match its slots by allocation rather
-            // than by registration order, Plugin name, version or Pack id.
+            // The set deduplicates handles. Check allocation identity too:
+            // a library can shadow a linked Plugin with the same name.
             let shipped = &loads[selection.files.len()..];
             let stateless_slots = set
                 .plugins()
                 .iter()
                 .enumerate()
                 .filter(|(_, plugin)| {
-                    matches!(plugin.source(), PluginSource::Linked)
-                        && plugin.name() != "rag"
+                    stateless_builtin(plugin)
                         && shipped
                             .iter()
                             .flatten()
@@ -316,17 +302,12 @@ impl PluginSets {
 fn inspect_reports(
     reports: &[PluginReport],
     selection: &Selection,
-    docs: bool,
 ) -> Result<(Vec<PluginInfo>, Vec<String>), Vec<Error>> {
     let mut active = Vec::new();
     let mut failures = Vec::new();
     let mut warnings = Vec::new();
     let mut tiers = BTreeMap::new();
-    let mut reports = reports.iter();
-    if docs && let Some(cli) = reports.next() {
-        failures.extend_from_slice(cli.failures());
-    }
-    for (index, report) in reports.enumerate() {
+    for (index, report) in reports.iter().enumerate() {
         let tier = selection.files.get(index).map(|file| file.tier);
         let mut shadowed = false;
         for error in report.failures() {
@@ -437,7 +418,7 @@ impl SharedRuntime {
         downloads: bool,
     ) -> Result<(Arc<Host>, Arc<Approved>), Vec<Error>> {
         self.check_scope().map_err(|error| vec![error])?;
-        let approved = self.plugins.select(key, false)?;
+        let approved = self.plugins.select(key)?;
         let config = super::rag::Settings::for_process(downloads);
         let attach = || {
             Host::builder(Arc::new(PromptSet::new()))

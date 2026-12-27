@@ -8,7 +8,6 @@ use runvil_journal::{ForkPoint, StopCondition};
 use tempfile::TempDir;
 
 use super::*;
-use crate::runner::CliDocPack;
 use crate::{InputSource, ReplaySpec, RunOutcome, RunRequest, execute};
 
 fn docs(set: &PluginSet, words: &[&str]) -> String {
@@ -110,7 +109,9 @@ fn exact_pack_and_tool_names_win_and_core_keeps_deduplicating() {
         .with_rust_plugin(|registry| {
             registry.insert(
                 PackInfo::new("vendor/replay").help("Custom replay Pack"),
-                |_: &runvil_types::PackId| Ok(Arc::new(CliDocPack) as Arc<dyn Pack>),
+                |_: &runvil_types::PackId| -> Result<Arc<dyn Pack>, _> {
+                    panic!("rendering help must not attach the vendor Pack")
+                },
             )
         })
         .build();
