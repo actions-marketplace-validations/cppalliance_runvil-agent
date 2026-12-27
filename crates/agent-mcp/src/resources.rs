@@ -2,11 +2,9 @@
 //! `resources/read`) backed by `PluginSet::help`, `docs/model-card.md`, and
 //! masked `agent-auth` role/provider status.
 
-use agent_host::{Diagnostic, PluginOptions, Redactor, SharedRuntime};
+use agent_host::{Diagnostic, ExitKind, PluginOptions, Redactor, SharedRuntime};
 use rmcp::model::{Resource, ResourceTemplate};
 use serde_json::json;
-
-use crate::tools::ToolOutcome;
 
 /// Static resource entries returned by `resources/list` (kept compact for IDE
 /// `@`-mention pickers).
@@ -51,12 +49,9 @@ pub(crate) async fn read_resource(
         } else {
             vec![trimmed.to_owned()]
         };
-        let md = help(runtime, topics).await.map_err(|e| {
-            e.payload["error_text"]
-                .as_str()
-                .unwrap_or("Unknown help topic")
-                .to_owned()
-        })?;
+        let md = help(runtime, topics)
+            .await
+            .map_err(|(diag, redactor)| diag.render_text(&redactor))?;
         return Ok(("text/markdown", md));
     }
     if uri == "runvil://models/roles" {
@@ -72,19 +67,27 @@ pub(crate) async fn read_resource(
 pub(crate) async fn help(
     runtime: &SharedRuntime,
     topics: Vec<String>,
-) -> Result<String, ToolOutcome> {
+) -> Result<String, (Diagnostic, Redactor)> {
     let runtime = runtime.clone();
     tokio::task::spawn_blocking(move || runtime.render_help(&PluginOptions::default(), &topics))
         .await
         .map_err(|_| {
-            ToolOutcome::err(
-                "mcp.internal",
-                "Help worker failed.",
-                "Check daemon health.",
+            (
+                Diagnostic::new(
+                    ExitKind::UsageOrCheck,
+                    "mcp.internal",
+                    "Help worker failed.",
+                    "",
+                    "Check daemon health.",
+                ),
+                Redactor::from_env(None),
             )
         })?
         .map_err(|failure| {
-            ToolOutcome::diagnostic(&Diagnostic::from_host_failure(&failure), failure.redactor())
+            (
+                Diagnostic::from_host_failure(&failure),
+                failure.redactor().clone(),
+            )
         })
         .map(|text| Redactor::from_env(None).redact_str(&text).into_owned())
 }

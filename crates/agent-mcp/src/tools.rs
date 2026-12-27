@@ -161,7 +161,7 @@ impl ToolContext {
             "open" | "get-workspace" | "close" => workspaces::handle(self, op.name, &args).await,
             "doc" => match resources::help(&self.runtime, strings(&args, "topics")).await {
                 Ok(markdown) => ToolOutcome::ok(json!({"markdown":markdown})),
-                Err(error) => error,
+                Err((diag, redactor)) => ToolOutcome::diagnostic(&diag, &redactor),
             },
             "models" => self.models(&args).await,
             "check" => self.check(&args).await,

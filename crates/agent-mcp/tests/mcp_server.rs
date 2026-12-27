@@ -653,6 +653,42 @@ async fn protocol_negotiation_and_http_harness_quirks() {
 }
 
 #[tokio::test]
+async fn unknown_help_topics_return_the_same_resource_and_tool_error() {
+    let handle = start_server(ServeOptions {
+        port: 0,
+        no_keyring: true,
+        publish_daemon_file: false,
+        ..ServeOptions::default()
+    })
+    .await
+    .expect("daemon");
+    let client = loopback_client();
+    let (sid, _) = init_session(&client, &handle).await;
+    let (_, resource) = post_rpc(
+        &client,
+        &handle.mcp_url(),
+        Some(&sid),
+        &json!({"jsonrpc":"2.0","id":2,"method":"resources/read",
+            "params":{"uri":"runvil://docs/unknown-topic"}}),
+    )
+    .await;
+    let tool = call_tool(
+        &client,
+        &handle,
+        &sid,
+        3,
+        "runvil_doc",
+        json!({"topics":["unknown-topic"]}),
+    )
+    .await;
+    assert_eq!(tool["result"]["isError"], true, "{tool}");
+    let text = &tool["result"]["structuredContent"]["error_text"];
+    assert!(text.is_string());
+    assert_eq!(resource["error"]["message"], *text);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn tool_schemas_are_sorted_flat_annotated_and_resources_render() {
     let handle = start_server(ServeOptions {
         port: 0,
