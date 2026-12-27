@@ -78,6 +78,9 @@ impl Default for ServeOptions {
 }
 
 /// Handle to a running loopback MCP HTTP daemon returned by [`start_server`].
+/// Dropping the handle requests shutdown. Await [`ServerHandle::shutdown`]
+/// to wait for the listener and discovery file to be cleaned up.
+#[must_use = "dropping the handle requests daemon shutdown"]
 #[derive(Debug)]
 pub struct ServerHandle {
     addr: SocketAddr,
@@ -114,12 +117,18 @@ impl ServerHandle {
     /// Triggers graceful shutdown and waits for the server task to finish.
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
-        let _ = self.join.await;
+        self.wait().await;
     }
 
     /// Waits until the server exits on its own (shutdown signal or idle timeout).
-    pub async fn wait(self) {
-        let _ = self.join.await;
+    pub async fn wait(mut self) {
+        let _ = (&mut self.join).await;
+    }
+}
+
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
     }
 }
 
@@ -248,17 +257,14 @@ pub async fn start_server(options: ServeOptions) -> Result<ServerHandle, McpErro
 /// # Errors
 /// Returns [`McpError`] if binding or `daemon.json` publication fails.
 pub async fn serve(options: ServeOptions) -> Result<(), McpError> {
-    let handle = start_server(options).await?;
+    let mut handle = start_server(options).await?;
     eprintln!("Runvil MCP daemon listening at {}", handle.mcp_url());
 
-    let shutdown_tx = handle.shutdown_tx.clone();
-    let mut join = handle.join;
     tokio::select! {
-        _ = &mut join => Ok(()),
+        _ = &mut handle.join => Ok(()),
         _ = tokio::signal::ctrl_c() => {
             eprintln!("\nShutting down Runvil MCP daemon...");
-            let _ = shutdown_tx.send(true);
-            let _ = join.await;
+            handle.shutdown().await;
             Ok(())
         }
     }
@@ -278,8 +284,8 @@ async fn run_accept_loop(
     loop {
         tokio::select! {
             biased;
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            change = shutdown_rx.changed() => {
+                if change.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
             }

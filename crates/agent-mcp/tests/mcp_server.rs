@@ -277,6 +277,51 @@ async fn call_tool(
 }
 
 #[tokio::test]
+async fn dropping_handle_or_canceling_serve_stops_the_daemon() {
+    for foreground in [false, true] {
+        let dir = TempDir::new().expect("run directory");
+        let options = ServeOptions {
+            port: 0,
+            run_dir: Some(dir.path().into()),
+            no_keyring: true,
+            ..ServeOptions::default()
+        };
+        let path = dir.path().join("daemon.json");
+        let addr = if foreground {
+            let task = tokio::spawn(agent_mcp::serve(options));
+            let info = tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    if let Some((info, _)) = agent_service::read_live_daemon(dir.path())
+                        .await
+                        .expect("probe")
+                    {
+                        break info;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("foreground daemon ready");
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            SocketAddr::from(([127, 0, 0, 1], info.port))
+        } else {
+            let handle = start_server(options).await.expect("background daemon");
+            assert!(path.exists());
+            handle.addr()
+        };
+        tokio::time::timeout(Duration::from_secs(7), async {
+            while path.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("discovery file removed");
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn legacy_clients_get_actionable_text_and_only_supported_result_fields() {
     let handle = start_server(ServeOptions {
         port: 0,
