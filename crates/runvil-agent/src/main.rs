@@ -5,8 +5,9 @@
 //! - Binary-only leaf crate with zero `src/lib.rs` surface; execution logic
 //!   lives in `agent-host`, credentials in `agent-auth`, daemon lifecycle in
 //!   `agent-service`, and MCP transport/protocol in `agent-mcp`.
-//! - Final prompt text or JSON-RPC frames go to `stdout`; diagnostics,
-//!   warnings, and run summaries go to `stderr` after secret redaction.
+//! - Prompt results, command output and JSON-RPC frames go to `stdout`.
+//!   Structured command output can accompany a failure. Redacted diagnostics,
+//!   warnings and run summaries go to `stderr`.
 
 mod auth_cmd;
 mod cli;

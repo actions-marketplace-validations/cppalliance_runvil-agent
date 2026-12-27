@@ -15,6 +15,7 @@ To check syntax, includes, Plugins and supplied input **without execution**, use
 - For standalone includes, repeat `--include-dir DIR` (alias `--prompts-dir`) to add search paths between the prompt directory and `RUNVIL_INCLUDE_DIRS`.
 - `runvil --workspace DIR main.md` selects a prompt by name from a directory. Use `runvil daemon open DIR` to reuse a snapshot, then `runvil daemon run main.md --workspace-id WORKSPACE_ID --offline`. See `runvil doc workspaces` for file grants and how to refresh after edits.
 - `--workdir DIR` separately mounts project files at `/` for tools instead of using memory. Lua `store` stays separate. Repeat disk grants when replaying.
+- For daemon commands and MCP calls, `workdir` also anchors relative standalone prompt, journal, output, trace, store dump and include paths. For example, `runvil daemon run hello.md --workdir project` reads `project/hello.md`. A workspace prompt stays a name inside its workspace. Checking resolves paths without giving tools disk access.
 
 ### Find a command or topic
 
@@ -147,6 +148,8 @@ Starting a daemon or a fresh online run starts background verification and, if n
 
 Install only trusted native Plugins. Every loaded Plugin can read the complete startup credentials. Configure trusted locations at launch. A prompt directory cannot supply libraries. The daemon controls Plugin paths and keyring policy.
 
+When a daemon replays a compatible recording it uses its installed Plugins and records that policy in the child manifest. A fresh local replay can narrow discovery using the recorded restrictions. To list role bindings without querying providers, use `runvil_models({"discover":false})`. Disabling the keyring still permits discovery through environment settings.
+
 - Repeat `--plugins-dir DIR` for search directories. `--plugin PATH` gives an explicit allowlist replacing defaults and built-ins. Use `--no-user-plugins`, `--no-system-plugins` or `--no-default-plugins` to disable scanning. `--no-keyring` uses flags and environment for credentials.
 - Direct Web searches share pacing per Brave key, including retries. `--search-rps RPS` overrides `RUNVIL_SEARCH_RPS` (default 1, positive finite). Changing root or rate preserves pending waits. Keys resolve from `--brave-key KEY`, `BRAVE_API_KEY`, then saved credentials. The current rate also applies to live searches during replay. Restart the daemon after settings changes once outstanding jobs finish.
 - **Connect an editor to Runvil**: `runvil mcp` bridges stdio to the loopback daemon. `runvil serve` runs it in the foreground. `runvil service install` installs a login service. Request `mcp-server` for client configuration and service management.
@@ -176,4 +179,5 @@ Let cancellation finish. After interruption keep the database, `-wal` and `-shm`
 ## Environment Variables & Exit Codes
 
 - `RUNVIL_MODEL`, `BRAVE_API_KEY`, `RUNVIL_SEARCH_RPS`, `BRAVE_SEARCH_BASE_URL`, `<PROVIDER>_BASE_URL`, `RUNVIL_CREDENTIALS_DIR`, `RUNVIL_JOURNAL`, `RUNVIL_INCLUDE_DIRS`, `RUNVIL_SERVE_PORT`, `RUNVIL_RUN_DIR`.
-- `--error-format json` gives structured diagnostics on stderr; the default is text. Exit codes: 0 success or pause, 1 runtime error, 2 usage, parse or check failure, 3 provider auth, configuration or transport failure, 4 timeout or cancellation, 5 Plugin load failure. A successful submission can still be pending. Follow its job handle.
+- `--error-format json` gives structured diagnostics on stderr; the default is text. With `runvil daemon` and `--json`, a structured reply goes to stdout even when it describes a failure.
+- Exit codes: 0 success or pause, 1 runtime or local daemon transport error, 2 usage, parse or check failure (including an unknown provider ID), 3 provider auth, configuration or transport failure, 4 timeout or cancellation, 5 Plugin load failure. A successful submission can still be pending. Follow its job handle.

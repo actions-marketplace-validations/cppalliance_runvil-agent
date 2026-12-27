@@ -42,3 +42,7 @@ Use `runvil step 1` for one section or `runvil step 1 --effect` for one effect. 
 
 For syntax request `engine/language`, for a directory `workspaces`, for a lost reply `jobs`.
 
+Daemon calls resolve relative file paths against `workdir` and keep workspace prompt names unchanged. Local daemon transport errors exit 1. If a submission loses its reply, look up its saved retry key before repeating work.
+
+Use `runvil_models({"discover":false})` for bindings alone. Even with the keyring disabled, discovery can contact providers configured through the environment. Finish jobs and save results before reinstalling the service.
+

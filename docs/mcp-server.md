@@ -48,3 +48,7 @@ Replace `runvil_continue` with `runvil_replay` and `runvil_step` with `runvil_re
 `runvil serve` listens on loopback (`/mcp`, `/health`). `runvil mcp` discovers or starts the daemon (`--url`, `--no-autostart`). Both accept `--idle-timeout SECONDS`, `--port PORT`, `--search-rps RPS` and `--no-keyring`. Daemon discovery uses `~/.runvil/run/daemon.json` by default.
 
 `runvil service install` accepts `--port`, `--search-rps` and `--no-keyring`. Use `runvil service status`, `start`, `stop` or `uninstall`. Service commands accept `--json`. Before restarting to pick up changed credentials, outbound servers or Plugins, finish outstanding jobs and save any results you need. A restart invalidates daemon handles.
+
+Installation checks for active jobs before changing the service. If it finds any, wait for them to finish and retry. Installation replaces an idle daemon and waits for the configured port to answer. Port zero selects the configured default for installation and an OS-assigned port for a transient launch. On Windows, unset `RUNVIL_RUN_DIR` for installation so the scheduled task and the CLI use the same directory.
+
+The bridge starts a daemon with a 30 minute idle timeout by default. The countdown starts after the last request or job completion, whichever comes later. An installed service stays up between jobs. New discovery records use an RFC 3339 string for `started_at`; older records may contain Unix seconds as text.
