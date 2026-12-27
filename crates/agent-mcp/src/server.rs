@@ -435,7 +435,7 @@ fn loopback_authority(raw: &str, expected_port: Option<u16>) -> bool {
     if !matches!(host, "127.0.0.1" | "[::1]") && !host.eq_ignore_ascii_case("localhost") {
         return false;
     }
-    raw == host
+    (raw == host && expected_port.is_none_or(|port| port == 80))
         || raw
             .strip_prefix(host)
             .and_then(|suffix| suffix.strip_prefix(':'))
@@ -501,6 +501,15 @@ mod tests {
         headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream;q=0"));
         accept_legacy_sse(&mut headers);
         assert_eq!(headers.get_all(ACCEPT).iter().count(), 1);
+    }
+
+    #[test]
+    fn portless_hosts_use_the_http_default_port() {
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            assert!(!loopback_authority(host, Some(8190)));
+            assert!(loopback_authority(host, Some(80)));
+            assert!(loopback_authority(host, None));
+        }
     }
 
     #[test]
