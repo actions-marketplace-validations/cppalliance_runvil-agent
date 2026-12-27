@@ -17,7 +17,7 @@ var.name = args.text or "world"
 
 ## Greet
 
-Hello, {{ var.name }}!
+Hello, {{var.name}}!
 
 ```lua
 return prose

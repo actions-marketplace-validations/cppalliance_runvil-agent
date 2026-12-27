@@ -42,8 +42,8 @@ fn substitution_fixes_distinguish_null_values_from_missing_keys() {
         assert_eq!(diag["code"], "substitution");
         diag
     };
-    let null = diagnostic("{{ args.k }}", r#"{"k":null}"#);
-    let missing = diagnostic("{{ args.k }}", "{}");
+    let null = diagnostic("{{args.k}}", r#"{"k":null}"#);
+    let missing = diagnostic("{{args.k}}", "{}");
     assert_eq!(null["facts"]["reason"], "null_value");
     assert_eq!(missing["facts"]["reason"], "missing_key");
     let null_fix = null["fix"].as_str().unwrap();
@@ -59,7 +59,7 @@ fn substitution_fixes_distinguish_null_values_from_missing_keys() {
     for fix in [null_fix, missing_fix] {
         assert!(!fix.contains("syntax"), "{fix}");
     }
-    let bad_path = diagnostic("{{ var }}", "{}");
+    let bad_path = diagnostic("{{var}}", "{}");
     assert!(bad_path["fix"].as_str().unwrap().contains("syntax"));
 }
 

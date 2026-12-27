@@ -6,7 +6,7 @@ Use `hello.md` from `quickstart`. Choose **one** path. Substitute the returned `
 
 1. Pause after Prepare: `runvil_run({"prompt":"hello.md","input":"Ada","offline":true,"journal":"runs.db","stop_after":"Prepare"})`. If you receive a pending job, call `runvil_get_job` with its `job_id` until it finishes. A pause is a finished operation.
 2. Inspect the pause: `runvil_inspect({"journal":"runs.db","run_id":7,"manifest":true,"events":true,"tail":3})`. Add `at` with the job's `pause_seq` to see exactly what was recorded before the pause. Without the cutoff, the timeline can include cleanup events after that point. Finish inspecting before opening the same journal for replay.
-3. Change the Greet text to `Welcome, {{ var.name }}!` and save. **Pass the edited file and the cutoff together**: `runvil_replay({"journal":"runs.db","run_id":7,"prompt":"hello.md","until_after":"Prepare","offline":true})`. Expect **Welcome, Ada!** in a new child run. Omitting `prompt` reuses archived sources, even after an in-place edit.
+3. Change the Greet text to `Welcome, {{var.name}}!` and save. **Pass the edited file and the cutoff together**: `runvil_replay({"journal":"runs.db","run_id":7,"prompt":"hello.md","until_after":"Prepare","offline":true})`. Expect **Welcome, Ada!** in a new child run. Omitting `prompt` reuses archived sources, even after an in-place edit.
 
 ```sh
 runvil daemon run hello.md --input Ada --offline --journal runs.db --stop-after Prepare
