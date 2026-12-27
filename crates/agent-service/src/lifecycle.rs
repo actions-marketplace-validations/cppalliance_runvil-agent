@@ -401,17 +401,26 @@ impl DaemonLock {
                     });
                 }
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                    if is_lock_stale(&lock_path, stale_age) {
-                        let _ = fs::remove_file(&lock_path);
-                        continue;
-                    }
+                    let removal_error = if is_lock_stale(&lock_path, stale_age) {
+                        fs::remove_file(&lock_path)
+                            .err()
+                            .filter(|err| err.kind() != ErrorKind::NotFound)
+                    } else {
+                        None
+                    };
                     if Instant::now() >= deadline {
+                        if let Some(err) = removal_error {
+                            return Err(ServiceError::Io(err));
+                        }
                         return Err(ServiceError::Timeout(format!(
                             "timed out acquiring lockfile {}",
                             lock_path.display()
                         )));
                     }
-                    tokio::time::sleep(retry_interval).await;
+                    tokio::time::sleep(
+                        retry_interval.min(deadline.saturating_duration_since(Instant::now())),
+                    )
+                    .await;
                 }
                 Err(err) => return Err(ServiceError::Io(err)),
             }
@@ -515,6 +524,36 @@ mod tests {
         // Pre-release < release -> replace (upgrade 1.0.0-rc.1 to 1.0.0).
         let prerelease = make_health("1.0.0-rc.1", "build-rc", 0, 100);
         assert!(should_replace_daemon(&prerelease, "1.0.0", "build-rel"));
+    }
+
+    #[tokio::test]
+    async fn stale_lock_removal_failure_yields_and_returns_io_at_deadline() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join(LOCK_FILE_NAME);
+        #[cfg(not(windows))]
+        fs::create_dir(&path).expect("unremovable lock");
+        // Windows rejects create_new on a directory before reaching stale removal.
+        #[cfg(windows)]
+        let _held = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            fs::write(&path, "stale").expect("seed lock");
+            OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&path)
+                .expect("deny delete sharing")
+        };
+        let timeout = Duration::from_millis(100);
+        let start = Instant::now();
+        let result = DaemonLock::acquire_with(
+            dir.path(),
+            Duration::ZERO,
+            Duration::from_millis(10),
+            timeout,
+        )
+        .await;
+        assert!(matches!(result, Err(ServiceError::Io(_))));
+        assert!((timeout..Duration::from_millis(500)).contains(&start.elapsed()));
     }
 
     #[tokio::test]
