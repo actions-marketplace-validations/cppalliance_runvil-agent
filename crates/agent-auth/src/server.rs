@@ -37,6 +37,7 @@ const ICON_PNG: &[u8] = include_bytes!("../assets/icon-64.png");
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 32 * 1024;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CALLBACK_READERS: usize = 8;
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(15);
 const CSP_HEADER: &str = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'";
 
@@ -340,75 +341,140 @@ pub async fn login_openrouter_pkce(
         let _ = open_browser(&auth_url);
     }
 
-    let deadline = time::Instant::now() + Duration::from_mins(5);
+    finish_login(
+        store,
+        listener,
+        session,
+        Duration::from_mins(5),
+        tokio::signal::ctrl_c(),
+    )
+    .await
+}
+
+async fn finish_login(
+    store: &CredentialStore,
+    listener: TcpListener,
+    session: PkceSession,
+    lifetime: Duration,
+    interrupt: impl Future,
+) -> Result<StorageKind, Error> {
+    let exchange = async {
+        let (stream, code, state) = wait_for_callback(listener, &session).await?;
+        let result = session.exchange(&code, Some(&state)).await;
+        Ok::<_, Error>((stream, result))
+    };
+    let (mut stream, result) = tokio::select! {
+        biased;
+        _ = interrupt => return Err(Error::canceled()),
+        () = time::sleep(lifetime) => return Err(Error::from_text(
+            ErrorCode::Timeout, "timed out waiting for browser login"
+        )),
+        result = exchange => result?,
+    };
+
+    // A blocking write cannot be canceled. After dispatch, report its actual result.
+    let (result, response) = match result {
+        Ok(key) => save_login(store, key).await,
+        Err(err) => (
+            Err(err),
+            html_response(
+                502,
+                "Bad Gateway",
+                "<p>Key exchange failed. Check terminal output for details.</p>",
+            ),
+        ),
+    };
+    let _ = time::timeout(
+        CONNECTION_TIMEOUT,
+        write_http_response(&mut stream, &response),
+    )
+    .await;
+    result
+}
+
+async fn save_login(
+    store: &CredentialStore,
+    key: String,
+) -> (Result<StorageKind, Error>, HttpResponse) {
+    let store = store.clone();
+    let result = tokio::task::spawn_blocking(move || store.set("openrouter", &key))
+        .await
+        .unwrap_or_else(|_| {
+            Err(Error::from_text(
+                ErrorCode::Io,
+                "credential storage task failed",
+            ))
+        });
+    let response = if result.is_ok() {
+        html_response(
+            200,
+            "OK",
+            "<!DOCTYPE html><html><body style=\"background:#181818;color:#F0F0F0;font-family:sans-serif;display:grid;place-items:center;height:100vh;margin:0;\"><div><h2 style=\"margin:0 0 8px;color:#3FA266;\">OpenRouter Connected</h2><p style=\"color:#F0F0F0BD;margin:0;\">API key saved to your keystore. You can close this tab.</p></div></body></html>",
+        )
+    } else {
+        html_response(
+            500,
+            "Internal Server Error",
+            "<p>Could not save the API key. Check terminal output for details.</p>",
+        )
+    };
+    (result, response)
+}
+
+async fn wait_for_callback(
+    listener: TcpListener,
+    session: &PkceSession,
+) -> Result<(TcpStream, String, String), Error> {
+    let port = listener
+        .local_addr()
+        .map_err(io_error("could not read the loopback address"))?
+        .port();
+    let mut readers = JoinSet::new();
     loop {
-        let accept_fut = listener.accept();
-        let (mut stream, _) = tokio::select! {
-            res = time::timeout_at(deadline, accept_fut) => {
-                res.map_err(|_| Error::from_text(ErrorCode::Timeout, "timed out waiting for browser callback"))?
-                    .map_err(io_error("could not accept browser callback"))?
+        tokio::select! {
+            biased;
+            completed = readers.join_next(), if !readers.is_empty() => {
+                if let Some(Ok(Ok(Some(callback)))) = completed {
+                    return Ok(callback);
+                }
             }
-            _ = tokio::signal::ctrl_c() => {
-                return Err(Error::canceled());
-            }
-        };
-
-        let Ok(Some(req)) = read_http_request(&mut stream).await else {
-            continue;
-        };
-        let Some(parsed) = parse_target_url(port, &req.target) else {
-            continue;
-        };
-        if parsed.path() != "/oauth/openrouter/callback" {
-            let resp = html_response(404, "Not Found", "<p>Not found.</p>");
-            let _ = write_http_response(&mut stream, &resp).await;
-            continue;
-        }
-        let params: BTreeMap<_, _> = parsed.query_pairs().into_owned().collect();
-        let Some(code) = params.get("code").filter(|c| !c.trim().is_empty()) else {
-            let resp = html_response(
-                400,
-                "Bad Request",
-                "<p>Missing authorization code. Waiting for approval callback...</p>",
-            );
-            let _ = write_http_response(&mut stream, &resp).await;
-            continue;
-        };
-        if !session.matches_state(params.get("state").map(String::as_str)) {
-            let resp = html_response(
-                400,
-                "Bad Request",
-                "<p>State mismatch on callback. Waiting for matching session...</p>",
-            );
-            let _ = write_http_response(&mut stream, &resp).await;
-            continue;
-        }
-
-        match session
-            .exchange(code, params.get("state").map(String::as_str))
-            .await
-        {
-            Ok(minted_key) => {
-                let kind = store.set("openrouter", &minted_key)?;
-                let resp = html_response(
-                    200,
-                    "OK",
-                    "<!DOCTYPE html><html><body style=\"background:#181818;color:#F0F0F0;font-family:sans-serif;display:grid;place-items:center;height:100vh;margin:0;\"><div><h2 style=\"margin:0 0 8px;color:#3FA266;\">OpenRouter Connected</h2><p style=\"color:#F0F0F0BD;margin:0;\">API key saved to your keystore. You can close this tab.</p></div></body></html>",
-                );
-                let _ = write_http_response(&mut stream, &resp).await;
-                return Ok(kind);
-            }
-            Err(err) => {
-                let resp = html_response(
-                    502,
-                    "Bad Gateway",
-                    "<p>Key exchange failed. Check terminal output for details.</p>",
-                );
-                let _ = write_http_response(&mut stream, &resp).await;
-                return Err(err);
+            accepted = listener.accept(), if readers.len() < MAX_CALLBACK_READERS => {
+                let (stream, _) = accepted.map_err(io_error("could not accept browser callback"))?;
+                readers.spawn(time::timeout(CONNECTION_TIMEOUT, read_callback(stream, port, session.clone())));
             }
         }
     }
+}
+
+async fn read_callback(
+    mut stream: TcpStream,
+    port: u16,
+    session: PkceSession,
+) -> Option<(TcpStream, String, String)> {
+    let req = read_http_request(&mut stream).await.ok()??;
+    let url = parse_target_url(port, &req.target)?;
+    let response = if !valid_host_header(&req.headers, port) {
+        html_response(403, "Forbidden", "<p>Invalid Host header.</p>")
+    } else if req.method != "GET" {
+        html_response(405, "Method Not Allowed", "<p>Expected GET.</p>")
+    } else if url.path() != "/oauth/openrouter/callback" {
+        html_response(404, "Not Found", "<p>Not found.</p>")
+    } else {
+        let mut params: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+        if let Some(code) = params.remove("code").filter(|c| !c.trim().is_empty())
+            && let Some(state) = params.remove("state")
+            && session.matches_state(Some(&state))
+        {
+            return Some((stream, code, state));
+        }
+        html_response(
+            400,
+            "Bad Request",
+            "<p>Invalid code or state. Waiting for approval callback...</p>",
+        )
+    };
+    let _ = write_http_response(&mut stream, &response).await;
+    None
 }
 
 async fn accept_loop(
@@ -1151,6 +1217,153 @@ mod tests {
 
     use super::{ConsoleOptions, saved_response, start_console};
     use crate::{CredentialStore, Dialect, discover_models};
+
+    async fn login_fixture() -> (TcpListener, super::PkceSession, Url, TcpListener) {
+        let (tokens, target) = super::bind_loopback().await.unwrap();
+        let (listener, addr) = super::bind_loopback().await.unwrap();
+        let session = super::PkceSession::generate(format!("http://{target}/keys")).unwrap();
+        let auth = session
+            .authorize_url(
+                &format!("http://{target}/auth"),
+                &format!("http://{addr}/oauth/openrouter/callback"),
+            )
+            .unwrap();
+        let mut callback = callback_url(&auth);
+        callback.query_pairs_mut().append_pair("code", "approved");
+        (listener, session, callback, tokens)
+    }
+
+    fn callback_url(auth: &str) -> Url {
+        let auth = Url::parse(auth).unwrap();
+        let (_, callback) = auth
+            .query_pairs()
+            .find(|(k, _)| k == "callback_url")
+            .unwrap();
+        Url::parse(&callback).unwrap()
+    }
+
+    #[tokio::test]
+    async fn login_skips_idle_and_invalid_callbacks_before_storing_one_key() {
+        let (listener, session, callback, tokens) = login_fixture().await;
+        let _idle = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let store = CredentialStore::in_memory();
+        let login = super::finish_login(
+            &store,
+            listener,
+            session,
+            Duration::from_secs(1),
+            std::future::pending::<()>(),
+        );
+        let browser = async {
+            let client = Client::builder().no_proxy().build().unwrap();
+            assert_eq!(
+                client.post(callback.clone()).send().await.unwrap().status(),
+                405
+            );
+            assert_eq!(
+                client
+                    .get(callback.clone())
+                    .header("Host", "example.invalid")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                403
+            );
+            let mut wrong = callback.clone();
+            wrong.set_query(Some("state=wrong&code=approved"));
+            assert_eq!(client.get(wrong).send().await.unwrap().status(), 400);
+            assert_eq!(client.get(callback).send().await.unwrap().status(), 200);
+        };
+        let exchange = async {
+            let (mut stream, _) = tokens.accept().await.unwrap();
+            let req = super::read_http_request(&mut stream)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(req.target, "/keys");
+            let response = super::json_ok(&serde_json::json!({"key":"mock-key"}));
+            super::write_http_response(&mut stream, &response)
+                .await
+                .unwrap();
+        };
+        let (result, (), ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(login, browser, exchange)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), store.storage_kind());
+        let provider = store.provider("openrouter").unwrap();
+        let endpoint = store
+            .resolver()
+            .with_environment(|_| None)
+            .model_endpoint(&provider)
+            .unwrap()
+            .unwrap();
+        assert_eq!(endpoint.key().unwrap().expose_secret(), "mock-key");
+    }
+
+    #[tokio::test]
+    async fn idle_connections_cannot_extend_the_login_deadline() {
+        let (listener, session, _, _tokens) = login_fixture().await;
+        let _idle = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let store = CredentialStore::in_memory();
+        let login = super::finish_login(
+            &store,
+            listener,
+            session,
+            Duration::from_millis(50),
+            std::future::pending::<()>(),
+        );
+        let err = timeout(Duration::from_secs(1), login)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, super::ErrorCode::Timeout);
+    }
+
+    #[tokio::test]
+    async fn interrupt_stops_a_pending_token_exchange() {
+        let (listener, session, callback, tokens) = login_fixture().await;
+        let store = CredentialStore::in_memory();
+        let (signal, interrupt) = tokio::sync::oneshot::channel();
+        let login =
+            super::finish_login(&store, listener, session, Duration::from_mins(5), interrupt);
+        let browser = Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(callback)
+            .send();
+        let stall = async {
+            let (mut stream, _) = tokens.accept().await.unwrap();
+            super::read_http_request(&mut stream)
+                .await
+                .unwrap()
+                .unwrap();
+            signal.send(()).unwrap();
+            let _ = stream.read(&mut [0]).await;
+        };
+        let (result, _, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(login, browser, stall)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap_err().code, super::ErrorCode::Canceled);
+    }
+
+    #[tokio::test]
+    async fn failed_storage_produces_a_browser_error_page() {
+        let (result, response) =
+            super::save_login(&CredentialStore::in_memory(), String::new()).await;
+        assert!(result.is_err());
+        assert_eq!(response.status, 500);
+        assert!(response.content_type.starts_with("text/html"));
+    }
 
     #[tokio::test]
     async fn discovers_custom_loopback_models_without_authentication() {
