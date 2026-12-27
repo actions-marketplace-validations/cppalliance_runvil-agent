@@ -35,6 +35,7 @@ tokio-util.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+time = { workspace = true, features = ["parsing"] }
 
 [lints]
 workspace = true

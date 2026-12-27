@@ -277,6 +277,34 @@ async fn call_tool(
 }
 
 #[tokio::test]
+async fn discovery_writes_rfc3339_and_accepts_legacy_epoch_seconds() {
+    use time::OffsetDateTime;
+    use time::format_description::well_known::Rfc3339;
+
+    let dir = TempDir::new().expect("run directory");
+    let handle = start_server(ServeOptions {
+        port: 0,
+        run_dir: Some(dir.path().into()),
+        no_keyring: true,
+        ..ServeOptions::default()
+    })
+    .await
+    .expect("daemon");
+    let path = dir.path().join("daemon.json");
+    let mut info: agent_service::DaemonInfo =
+        serde_json::from_slice(&std::fs::read(path).expect("discovery file")).expect("daemon info");
+    OffsetDateTime::parse(&info.started_at, &Rfc3339).expect("RFC 3339 startup time");
+    info.started_at = "1700000000".into();
+    agent_service::write_daemon_file(dir.path(), &info).expect("legacy discovery file");
+    let (legacy, _) = agent_service::read_live_daemon(dir.path())
+        .await
+        .expect("probe")
+        .expect("live daemon");
+    assert_eq!(legacy.started_at, info.started_at);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn dropping_handle_or_canceling_serve_stops_the_daemon() {
     for foreground in [false, true] {
         let dir = TempDir::new().expect("run directory");

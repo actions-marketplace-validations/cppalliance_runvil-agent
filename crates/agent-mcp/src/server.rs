@@ -6,7 +6,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use agent_host::SharedRuntime;
 use agent_service::{
@@ -28,6 +28,8 @@ use rmcp::transport::common::http_header::{
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq as _;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -238,7 +240,9 @@ pub async fn start_server(options: ServeOptions) -> Result<ServerHandle, McpErro
             token: daemon_token.clone(),
             version: String::from(env!("CARGO_PKG_VERSION")),
             build_id,
-            started_at: unix_timestamp_string(),
+            started_at: OffsetDateTime::now_utc()
+                .format(&Rfc3339)
+                .map_err(std::io::Error::other)?,
         };
         write_daemon_file(&dir, &info)?;
         Some(dir)
@@ -482,13 +486,6 @@ fn random_hex(num_bytes: usize) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
-}
-
-fn unix_timestamp_string() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    format!("{secs}")
 }
 
 #[cfg(test)]
