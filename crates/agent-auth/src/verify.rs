@@ -1,5 +1,6 @@
-//! Live HTTP credential verification and parallel `/models` discovery built
-//! on [`runvil_client::Client::fetch_models`].
+//! Credential verification uses [`runvil_client::Client::fetch_models`] or a
+//! provider-specific probe. Parallel discovery uses
+//! [`runvil_client::Client::fetch_route_models`] for each model endpoint.
 
 use std::num::NonZeroU64;
 use std::time::Duration;
@@ -32,16 +33,17 @@ const MAX_MODELS_BYTES: NonZeroU64 = {
     v
 };
 
-/// Result of probing an upstream provider endpoint with a candidate API key.
+/// Result of a provider credential check or an HTTP MCP reachability probe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum VerifyOutcome {
-    /// Upstream accepted the credential (`2xx`).
+    /// The probe succeeded. An MCP probe does not test individual tools.
     Valid {
         /// Short summary message.
         message: String,
     },
-    /// Upstream accepted the credential (`429`), though the account is rate-limited.
+    /// The probe treats a rate or quota limit as a positive result. This
+    /// includes HTTP 429 from MCP, OpenRouter and Brave, but not Hugging Face.
     ValidRateLimited {
         /// Short summary message.
         message: String,
@@ -53,7 +55,9 @@ pub enum VerifyOutcome {
         /// Sanitized upstream failure message.
         message: String,
     },
-    /// Network, DNS, TLS, or upstream `5xx` error prevented verification.
+    /// Verification was inconclusive. Causes include transport failures,
+    /// redirects, server errors, other 4xx responses such as 404, HTTP 429
+    /// from Hugging Face Hub, and MCP protocol errors even on HTTP success.
     Unreachable {
         /// Sanitized transport or server message.
         message: String,
@@ -92,7 +96,9 @@ pub struct ProviderModels {
     pub provider_id: String,
     /// Human-readable provider display name.
     pub display_name: String,
-    /// Discovered models sorted by `slug`.
+    /// Models in provider order (typically newest first for OpenAI and
+    /// Anthropic). Gemini uses a heuristic based on latest aliases, version
+    /// numbers and dates in model IDs.
     pub models: Vec<DiscoveredModel>,
     /// Sanitized error from preparing or querying this provider.
     pub error: Option<String>,
@@ -112,8 +118,13 @@ impl ProviderModels {
 /// Probes `entry` at the caller's resolved URL using [`ProviderClient::fetch_models`],
 /// OpenRouter `/auth/key`, Brave Search, or Hugging Face Hub `/api/whoami-v2`.
 ///
+/// A credential check requires a nonempty secret, including on loopback.
+/// Use [`discover_models`] to list models on an explicitly configured
+/// loopback endpoint that accepts requests without a key.
+///
 /// # Errors
-/// Returns an error for an invalid key, URL or client configuration.
+/// Returns an error for invalid input or client setup. A rejected credential
+/// or an inconclusive probe returns a [`VerifyOutcome`] instead.
 pub async fn verify_credential(
     entry: &ProviderEntry,
     raw_secret: &str,
@@ -881,6 +892,21 @@ mod tests {
             }
         });
         (url, seen, task)
+    }
+
+    #[tokio::test]
+    async fn verification_distinguishes_a_missing_key_from_an_inconclusive_probe() {
+        let entry = find_provider("unsloth").unwrap();
+        let (url, seen, task) =
+            serve_ping_seq(vec![("404 Not Found", "text/plain", "", None)]).await;
+        let err = super::verify_credential(entry, "", &url).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidValue);
+        let outcome = super::verify_credential(entry, "mock-key", &url)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, VerifyOutcome::Unreachable { .. }));
+        task.await.unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
