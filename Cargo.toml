@@ -24,7 +24,7 @@ http-body-util = "0.1"
 httparse = "1"
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["http1", "server", "server-graceful", "tokio"] }
-mcp-plugin = { package = "plugin-mcp-client", git = "https://github.com/cppalliance/runvil-plugin-mcp", rev = "0fba29ec0d49ee198d11674907f14eca4c7cd47d", default-features = false }
+mcp-plugin = { package = "plugin-mcp-client", git = "https://github.com/cppalliance/runvil-plugin-mcp", rev = "5bb8deca9931e8556a3f8fc531b35a3c0540b06a", default-features = false }
 lexical-plugin = { package = "plugin-lexical", version = "0.3.0", git = "https://github.com/cppalliance/runvil-core", rev = "c9be3c0aa963dd8de8421dbff2f731d2822e8995", default-features = false }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 rand = "0.9"

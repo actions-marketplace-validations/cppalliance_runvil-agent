@@ -2346,12 +2346,13 @@ dependencies = [
 [[package]]
 name = "plugin-mcp-client"
 version = "0.1.0"
-source = "git+https://github.com/cppalliance/runvil-plugin-mcp?rev=0fba29ec0d49ee198d11674907f14eca4c7cd47d#0fba29ec0d49ee198d11674907f14eca4c7cd47d"
+source = "git+https://github.com/cppalliance/runvil-plugin-mcp?rev=5bb8deca9931e8556a3f8fc531b35a3c0540b06a#5bb8deca9931e8556a3f8fc531b35a3c0540b06a"
 dependencies = [
  "futures-util",
  "reqwest",
  "rmcp",
  "runvil-plugin-sdk",
+ "serde",
  "serde_json",
  "sha2",
  "tokio",

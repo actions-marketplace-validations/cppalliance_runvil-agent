@@ -601,8 +601,8 @@ fn models_reports_invalid_credentials_without_losing_other_providers() {
             .contains("control characters")
     );
     assert_eq!(rows[1]["provider_id"], "openai");
-    assert_eq!(rows[1]["models"][0]["slug"], "openai-responses/available");
-    assert_eq!(rows[1]["models"][1]["slug"], "openai/available");
+    assert_eq!(rows[1]["models"][0]["slug"], "openai/available");
+    assert_eq!(rows[1]["models"][1]["slug"], "openai-responses/available");
     assert!(rows[1]["error"].is_null());
 }
 
