@@ -126,7 +126,7 @@ pub(crate) async fn maybe_recover_interactively(
         open_browser: true,
         ..ConsoleOptions::default()
     };
-    if run_console(store.clone(), opts).await.is_err() {
+    if run_console(&store, opts).await.is_err() {
         return None;
     }
     let has_key = provider.resolve().ok().and_then(|r| r.key).is_some();
@@ -157,7 +157,7 @@ async fn run_ui(args: AuthUiArgs) -> Result<(), Diagnostic> {
         local_service: load_local_service_summary().await,
         ..ConsoleOptions::default()
     };
-    run_console(store, options).await.map_err(map_auth_error)
+    run_console(&store, options).await.map_err(map_auth_error)
 }
 
 fn run_status(args: &AuthStatusArgs) -> Result<Option<String>, Diagnostic> {
@@ -450,7 +450,7 @@ async fn run_login(args: AuthLoginArgs) -> Result<(), Diagnostic> {
         ));
     }
     let store = CredentialStore::open_default();
-    let kind = login_openrouter_pkce(&store, !args.no_open, None, None)
+    let kind = login_openrouter_pkce(&store, !args.no_open)
         .await
         .map_err(map_auth_error)?;
     eprintln!(

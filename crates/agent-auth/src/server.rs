@@ -66,10 +66,6 @@ pub struct ConsoleOptions {
     pub open_browser: bool,
     /// Maximum idle lifetime before the local server shuts down automatically.
     pub idle_timeout: Duration,
-    /// Optional override for OpenRouter's OAuth authorize URL (used in tests).
-    pub oauth_authorize_override: Option<String>,
-    /// Optional override for OpenRouter's OAuth token URL (used in tests).
-    pub oauth_token_override: Option<String>,
     /// Optional snapshot of the local Runvil MCP HTTP service for display.
     pub local_service: Option<LocalServiceSummary>,
 }
@@ -80,8 +76,6 @@ impl Default for ConsoleOptions {
             focus: None,
             open_browser: true,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
-            oauth_authorize_override: None,
-            oauth_token_override: None,
             local_service: None,
         }
     }
@@ -125,8 +119,8 @@ struct ServerState {
     port: u16,
     session_token: String,
     focus: Option<String>,
-    oauth_authorize_override: Option<String>,
-    oauth_token_override: Option<String>,
+    #[cfg(test)]
+    mock_openrouter: Option<SocketAddr>,
     local_service: Option<LocalServiceSummary>,
     registry_origin: Option<Url>,
     pkce: Arc<Mutex<Option<PkceSession>>>,
@@ -236,8 +230,9 @@ async fn bind_loopback() -> Result<(TcpListener, SocketAddr), Error> {
 }
 
 pub(crate) async fn start_console(
-    store: CredentialStore,
+    store: &CredentialStore,
     options: ConsoleOptions,
+    #[cfg(test)] mock_openrouter: Option<SocketAddr>,
 ) -> Result<ConsoleHandle, Error> {
     let session_token = random::session_token()?;
 
@@ -256,12 +251,12 @@ pub(crate) async fn start_console(
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let state = ServerState {
-        store,
+        store: store.clone(),
         port,
         session_token: session_token.clone(),
         focus,
-        oauth_authorize_override: options.oauth_authorize_override,
-        oauth_token_override: options.oauth_token_override,
+        #[cfg(test)]
+        mock_openrouter,
         local_service: options.local_service,
         registry_origin: None,
         pkce: Arc::new(Mutex::new(None)),
@@ -291,8 +286,14 @@ pub(crate) async fn start_console(
 ///
 /// # Errors
 /// Returns an error if the console cannot resolve its focus, start or finish a session.
-pub async fn run_console(store: CredentialStore, options: ConsoleOptions) -> Result<(), Error> {
-    let mut handle = start_console(store, options).await?;
+pub async fn run_console(store: &CredentialStore, options: ConsoleOptions) -> Result<(), Error> {
+    let mut handle = start_console(
+        store,
+        options,
+        #[cfg(test)]
+        None,
+    )
+    .await?;
     eprintln!("Runvil Credentials Console listening at:");
     eprintln!("  {}", handle.url());
     eprintln!("Press Ctrl+C or click Done in the browser when finished.");
@@ -315,8 +316,6 @@ pub async fn run_console(store: CredentialStore, options: ConsoleOptions) -> Res
 pub async fn login_openrouter_pkce(
     store: &CredentialStore,
     auto_open: bool,
-    authorize_override: Option<&str>,
-    token_override: Option<&str>,
 ) -> Result<StorageKind, Error> {
     let entry = find_provider("openrouter")?;
     let Some(oauth) = &entry.oauth else {
@@ -325,15 +324,12 @@ pub async fn login_openrouter_pkce(
             "OpenRouter OAuth metadata missing from providers.toml",
         ));
     };
-    let authorize_base = authorize_override.unwrap_or(&oauth.authorize_url);
-    let token_url = token_override.unwrap_or(&oauth.token_url).to_owned();
-
     let (listener, addr) = bind_loopback().await?;
     let port = addr.port();
     let callback_base = format!("http://127.0.0.1:{port}/oauth/openrouter/callback");
 
-    let session = PkceSession::generate(token_url)?;
-    let auth_url = session.authorize_url(authorize_base, &callback_base)?;
+    let session = PkceSession::generate(oauth.token_url.clone())?;
+    let auth_url = session.authorize_url(&oauth.authorize_url, &callback_base)?;
 
     eprintln!("Open this URL in your browser to mint an OpenRouter API key:");
     eprintln!("  {auth_url}");
@@ -953,21 +949,22 @@ fn handle_oauth_start(state: &ServerState) -> HttpResponse {
     let Some(oauth) = &entry.oauth else {
         return json_error(500, "Internal Server Error", "openrouter oauth missing");
     };
-    let authorize_url = state
-        .oauth_authorize_override
-        .as_deref()
-        .unwrap_or(&oauth.authorize_url);
-    let token_url = state
-        .oauth_token_override
-        .clone()
-        .unwrap_or_else(|| oauth.token_url.clone());
+    let urls = (oauth.authorize_url.clone(), oauth.token_url.clone());
+    #[cfg(test)]
+    let urls = state.mock_openrouter.map_or(urls, |addr| {
+        (
+            format!("http://{addr}/auth"),
+            format!("http://{addr}/api/v1/auth/keys"),
+        )
+    });
+    let (authorize_url, token_url) = urls;
 
     let session = match PkceSession::generate(token_url) {
         Ok(session) => session,
         Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
     };
     let callback_base = format!("http://127.0.0.1:{}/oauth/openrouter/callback", state.port);
-    let redirect = match session.authorize_url(authorize_url, &callback_base) {
+    let redirect = match session.authorize_url(&authorize_url, &callback_base) {
         Ok(url) => url,
         Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
     };
@@ -1505,8 +1502,7 @@ mod tests {
             port: 0,
             session_token: String::from("tok"),
             focus: None,
-            oauth_authorize_override: None,
-            oauth_token_override: None,
+            mock_openrouter: None,
             local_service: None,
             registry_origin: None,
             pkce: Arc::new(Mutex::new(None)),
@@ -1541,7 +1537,7 @@ mod tests {
         let store = CredentialStore::in_memory();
         let label = store.storage_kind().label();
         let handle = start_console(
-            store,
+            &store,
             ConsoleOptions {
                 open_browser: false,
                 idle_timeout: if matches!(stop, Stop::Idle) {
@@ -1551,6 +1547,7 @@ mod tests {
                 },
                 ..ConsoleOptions::default()
             },
+            None,
         )
         .await
         .unwrap();
@@ -1664,15 +1661,14 @@ mod tests {
         store.set("gemini", raw_secret).expect("seed gemini");
 
         let handle = start_console(
-            store.clone(),
+            &store,
             ConsoleOptions {
                 focus: Some(String::from("google")),
                 open_browser: false,
                 idle_timeout: Duration::from_secs(30),
-                oauth_authorize_override: None,
-                oauth_token_override: None,
                 local_service: None,
             },
+            None,
         )
         .await
         .expect("start console");
@@ -1750,13 +1746,12 @@ mod tests {
         assert!(super::CONNECTION_TIMEOUT > crate::verify::VERIFY_TIMEOUT);
         let (tokens, addr) = super::bind_loopback().await.unwrap();
         let handle = start_console(
-            CredentialStore::in_memory(),
+            &CredentialStore::in_memory(),
             ConsoleOptions {
                 open_browser: false,
-                oauth_authorize_override: Some(format!("http://{addr}/auth")),
-                oauth_token_override: Some(format!("http://{addr}/keys")),
                 ..ConsoleOptions::default()
             },
+            Some(addr),
         )
         .await
         .unwrap();
@@ -1809,7 +1804,7 @@ mod tests {
         let mock_or = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("mock openrouter");
-        let mock_port = mock_or.local_addr().expect("addr").port();
+        let mock_addr = mock_or.local_addr().expect("addr");
         let mock_task = tokio::spawn(async move {
             let (mut stream, _) = mock_or.accept().await.expect("accept");
             let mut buf = [0_u8; 4096];
@@ -1827,17 +1822,14 @@ mod tests {
 
         let store = CredentialStore::in_memory();
         let handle = start_console(
-            store.clone(),
+            &store,
             ConsoleOptions {
                 focus: None,
                 open_browser: false,
                 idle_timeout: Duration::from_secs(30),
-                oauth_authorize_override: Some(format!("http://127.0.0.1:{mock_port}/auth")),
-                oauth_token_override: Some(format!(
-                    "http://127.0.0.1:{mock_port}/api/v1/auth/keys"
-                )),
                 local_service: None,
             },
+            Some(mock_addr),
         )
         .await
         .expect("start console");
@@ -1907,7 +1899,7 @@ mod tests {
     async fn console_mcp_crud_toggle_verify_and_config_usage_round_trip() {
         let store = CredentialStore::in_memory();
         let handle = start_console(
-            store.clone(),
+            &store,
             ConsoleOptions {
                 open_browser: false,
                 idle_timeout: Duration::from_secs(30),
@@ -1922,6 +1914,7 @@ mod tests {
                 }),
                 ..ConsoleOptions::default()
             },
+            None,
         )
         .await
         .expect("start console");
