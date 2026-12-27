@@ -54,9 +54,10 @@ class ConsoleTest(unittest.TestCase):
             self.providers.append(provider)
             route.fulfill(json={"status": provider})
         elif url.endswith("/api/models"):
-            route.fulfill(json={"providers": [
+            models = getattr(self, "discovered_models", [
                 {"display_name": "Example", "error": "Unavailable"}
-            ]})
+            ])
+            route.fulfill(json={"providers": models})
         elif url.endswith("/api/mcp-servers/verify"):
             route.fulfill(json={"outcome": {"status": "valid", "message": "Endpoint answered. Tools not checked."}, "warnings": []})
         elif "/api/mcp-servers" in url:
@@ -322,6 +323,40 @@ class ConsoleTest(unittest.TestCase):
         # Delete removes row.
         self.page.get_by_role("button", name="Delete", exact=True).click()
         expect(self.page.locator('[data-mcp-name="github"]')).to_have_count(0)
+
+    def test_discovered_models_routes_top12_assign_and_remove(self):
+        openai_models = []
+        for i in range(15):
+            openai_models.append({"slug": f"openai/gpt-{15 - i}", "model_id": f"gpt-{15 - i}"})
+            openai_models.append({"slug": f"openai-responses/gpt-{15 - i}", "model_id": f"gpt-{15 - i}"})
+        self.discovered_models = [
+            {"provider_id": "openai", "display_name": "OpenAI", "models": openai_models, "error": None}
+        ]
+        self.page.locator('button.nav-item[data-filter="roles"]').click()
+        self.page.get_by_role("button", name="Refresh Live Models").click()
+        card = self.page.locator('[data-model-provider="openai"]')
+        expect(card).to_be_visible()
+        # Defaults to Responses route and top 12 models.
+        expect(card.locator('[data-route="openai-responses"]')).to_have_class("model-route-btn is-active")
+        expect(card.locator(".model-cell")).to_have_count(12)
+        expect(card.locator(".model-cell").first).to_contain_text("openai-responses/gpt-15")
+        # Show all expands to 15 on this route (not 30 combined).
+        card.locator('[data-toggle-models="openai"]').click()
+        expect(card.locator(".model-cell")).to_have_count(15)
+        # Assign older model to strong role via popover; stays green and visible even when collapsed.
+        card.locator('[data-model-slug="openai-responses/gpt-1"]').click()
+        card.locator('.model-popover [data-role-action="strong"]').click()
+        expect(card.locator('[data-model-slug="openai-responses/gpt-1"]')).to_have_class("model-cell is-assigned")
+        card.locator('[data-toggle-models="openai"]').click()
+        expect(card.locator('[data-model-slug="openai-responses/gpt-1"]')).to_be_visible()
+        expect(card.locator('[data-model-slug="openai-responses/gpt-1"]')).to_contain_text("strong")
+        # Remove from role via popover toggle.
+        card.locator('[data-model-slug="openai-responses/gpt-1"]').click()
+        card.locator('.model-popover [data-role-action="strong"]').click()
+        expect(card.locator('[data-model-slug="openai-responses/gpt-1"]')).to_have_count(0)
+        # Switch route tab to Chat Completions.
+        card.locator('[data-route="openai"]').click()
+        expect(card.locator(".model-cell").first).to_contain_text("openai/gpt-15")
 
     def test_compact_nav_visible_below_760px(self):
         self.page.set_viewport_size({"width": 640, "height": 800})

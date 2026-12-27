@@ -646,21 +646,130 @@ html, body {
 .field-group .mcp-url-input { height: 34px; font-size: var(--font-size-sm); }
 .role-row { padding: 14px 18px; }
 .role-row .url-input { height: var(--height-base); }
+.model-card { overflow: visible; }
 .model-group { padding: 14px 18px; }
+.model-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.model-route-tabs {
+  display: inline-flex;
+  gap: 4px;
+}
+.model-route-btn {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+  border-radius: var(--radius);
+  border: 1px solid var(--cursor-stroke-secondary);
+  background: transparent;
+  color: var(--cursor-text-secondary);
+  font-family: inherit;
+  cursor: pointer;
+}
+.model-route-btn:hover { color: var(--cursor-text-primary); }
+.model-route-btn.is-active {
+  color: var(--cursor-text-primary);
+  background: var(--cursor-bg-quinary);
+  border-color: var(--cursor-stroke-primary);
+}
 .model-table {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
   gap: 4px 20px;
   margin: 12px 0 0 19px;
 }
+.model-cell-wrap {
+  position: relative;
+  min-width: 0;
+}
 .model-cell {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  text-align: left;
   font-family: var(--code-font);
   font-size: var(--font-size-xs);
   color: var(--cursor-text-secondary);
-  padding: 3px 0;
+  padding: 4px 6px;
+  margin: 0 -6px;
+  cursor: pointer;
+}
+.model-cell:hover, .model-cell.is-open {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--cursor-text-primary);
+}
+.model-cell.is-assigned {
+  color: var(--cursor-green);
+}
+.model-cell-slug {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
+}
+.model-role-tags {
+  display: inline-flex;
+  gap: 3px;
+  flex-shrink: 0;
+}
+.model-role-tag {
+  font-family: var(--font-prose);
+  font-size: 10px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+  color: var(--cursor-green);
+  border: 1px solid color-mix(in srgb, var(--cursor-green) 42%, transparent);
+  background: color-mix(in srgb, var(--cursor-green) 10%, transparent);
+}
+.model-popover {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 4px);
+  z-index: 45;
+  min-width: 180px;
+  padding: 6px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--cursor-stroke-primary);
+  background: var(--cursor-bg-elevated);
+  box-shadow: var(--cursor-box-shadow-base);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.model-popover-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--cursor-text-primary);
+  font-family: inherit;
+  font-size: var(--font-size-xs);
+  cursor: pointer;
+  text-align: left;
+}
+.model-popover-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+.model-popover-btn.is-active {
+  color: var(--cursor-green);
+  background: color-mix(in srgb, var(--cursor-green) 12%, transparent);
+}
+.model-toggle-row {
+  margin: 10px 0 0 19px;
 }
 .model-empty {
   margin: 12px 0 0 19px;
@@ -1428,6 +1537,9 @@ html, body {
     mcpOverrideActive: false,
     localService: null,
     discovered: [],
+    expandedModelGroups: Object.create(null),
+    modelRouteFilter: Object.create(null),
+    openModelPicker: null,
     loadingModels: false,
     filter: 'all',
     query: '',
@@ -2108,8 +2220,9 @@ html, body {
     } else {
       for (const prov of state.discovered) {
         const card = document.createElement('div');
-        card.className = 'glass-card';
+        card.className = 'glass-card model-card';
         card.style.marginBottom = '14px';
+        card.dataset.modelProvider = prov.provider_id;
         const group = document.createElement('div');
         group.className = 'model-group';
         const top = document.createElement('div');
@@ -2130,13 +2243,70 @@ html, body {
           top.appendChild(errChip);
           group.appendChild(top);
         } else {
-          const modelsList = (prov.models || []).filter(m => !state.query || m.slug.toLowerCase().includes(state.query.toLowerCase()));
+          const rawModels = prov.models || [];
+          const routeGroups = new Map();
+          for (const m of rawModels) {
+            const slash = m.slug.indexOf('/');
+            const route = slash > 0 ? m.slug.slice(0, slash) : prov.provider_id;
+            if (!routeGroups.has(route)) routeGroups.set(route, []);
+            routeGroups.get(route).push(m);
+          }
+          const routes = [...routeGroups.keys()];
+          let activeRoute = state.modelRouteFilter[prov.provider_id];
+          if (!activeRoute || !routeGroups.has(activeRoute)) {
+            activeRoute = routeGroups.has('openai-responses') ? 'openai-responses' : routes[0];
+          }
+          const routeModels = activeRoute ? (routeGroups.get(activeRoute) || []) : [];
+          const q = state.query.toLowerCase();
+          const filtered = routeModels.filter(m => !q || m.slug.toLowerCase().includes(q));
+
+          const assignedBySlug = new Map();
+          for (const spec of ROLE_SPECS) {
+            const bound = (state.roleDrafts[spec.id] || '').trim();
+            if (!bound) continue;
+            if (!assignedBySlug.has(bound)) assignedBySlug.set(bound, []);
+            assignedBySlug.get(bound).push(spec.id);
+          }
+
+          const headRight = document.createElement('div');
+          headRight.className = 'model-head-right';
+          if (routes.length > 1) {
+            const tabRow = document.createElement('div');
+            tabRow.className = 'model-route-tabs';
+            for (const route of routes) {
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.className = 'model-route-btn' + (route === activeRoute ? ' is-active' : '');
+              btn.dataset.route = route;
+              const label = route === 'openai-responses'
+                ? 'Responses'
+                : route === 'openai'
+                  ? 'Chat Completions'
+                  : route;
+              btn.textContent = `${label} (${routeGroups.get(route).length})`;
+              btn.addEventListener('click', () => {
+                state.modelRouteFilter[prov.provider_id] = route;
+                state.openModelPicker = null;
+                render();
+              });
+              tabRow.appendChild(btn);
+            }
+            headRight.appendChild(tabRow);
+          }
           const countChip = document.createElement('span');
           countChip.className = 'chip chip--ok';
-          countChip.textContent = `${modelsList.length} models`;
-          top.appendChild(countChip);
+          countChip.textContent = `${filtered.length} models`;
+          headRight.appendChild(countChip);
+          top.appendChild(headRight);
           group.appendChild(top);
-          if (modelsList.length === 0) {
+
+          const TOP_RECENT_MODELS = 12;
+          const isExpanded = Boolean(state.expandedModelGroups[prov.provider_id]);
+          const shown = (isExpanded || Boolean(q))
+            ? filtered
+            : filtered.filter((m, idx) => idx < TOP_RECENT_MODELS || assignedBySlug.has(m.slug));
+
+          if (filtered.length === 0) {
             const none = document.createElement('div');
             none.className = 'model-empty';
             none.textContent = 'No models matched filter.';
@@ -2144,14 +2314,101 @@ html, body {
           } else {
             const table = document.createElement('div');
             table.className = 'model-table';
-            for (const m of modelsList) {
-              const cell = document.createElement('div');
-              cell.className = 'model-cell';
-              cell.textContent = m.slug;
-              cell.title = m.slug;
-              table.appendChild(cell);
+            for (const m of shown) {
+              const wrap = document.createElement('div');
+              wrap.className = 'model-cell-wrap';
+              const roles = assignedBySlug.get(m.slug) || [];
+              const pickerOpen = state.openModelPicker === m.slug;
+
+              const cell = document.createElement('button');
+              cell.type = 'button';
+              cell.className = 'model-cell'
+                + (roles.length > 0 ? ' is-assigned' : '')
+                + (pickerOpen ? ' is-open' : '');
+              cell.dataset.modelSlug = m.slug;
+              cell.title = roles.length > 0
+                ? `${m.slug} (assigned: ${roles.join(', ')})`
+                : `${m.slug} (click to assign role)`;
+              cell.setAttribute('aria-expanded', pickerOpen ? 'true' : 'false');
+
+              const slugSpan = document.createElement('span');
+              slugSpan.className = 'model-cell-slug';
+              slugSpan.textContent = m.slug;
+              cell.appendChild(slugSpan);
+
+              if (roles.length > 0) {
+                const tags = document.createElement('span');
+                tags.className = 'model-role-tags';
+                for (const r of roles) {
+                  const tag = document.createElement('span');
+                  tag.className = 'model-role-tag';
+                  tag.textContent = r;
+                  tags.appendChild(tag);
+                }
+                cell.appendChild(tags);
+              }
+
+              cell.addEventListener('click', (e) => {
+                e.stopPropagation();
+                state.openModelPicker = pickerOpen ? null : m.slug;
+                render();
+              });
+              wrap.appendChild(cell);
+
+              if (pickerOpen) {
+                const pop = document.createElement('div');
+                pop.className = 'model-popover';
+                pop.setAttribute('role', 'menu');
+                pop.addEventListener('click', (e) => e.stopPropagation());
+                for (const spec of ROLE_SPECS) {
+                  const isBoundHere = (state.roleDrafts[spec.id] || '').trim() === m.slug;
+                  const pBtn = document.createElement('button');
+                  pBtn.type = 'button';
+                  pBtn.className = 'model-popover-btn' + (isBoundHere ? ' is-active' : '');
+                  pBtn.setAttribute('role', 'menuitem');
+                  pBtn.dataset.roleAction = spec.id;
+                  const lbl = document.createElement('span');
+                  lbl.textContent = spec.id;
+                  const hint = document.createElement('span');
+                  hint.textContent = isBoundHere ? 'Remove' : 'Assign';
+                  pBtn.append(lbl, hint);
+                  pBtn.addEventListener('click', () => {
+                    if (isBoundHere) {
+                      state.roleDrafts[spec.id] = '';
+                      showToast(`Removed ${m.slug} from ${spec.id}. Click Save Roles to persist.`, 'info');
+                    } else {
+                      state.roleDrafts[spec.id] = m.slug;
+                      showToast(`Assigned ${spec.id} to ${m.slug}. Click Save Roles to persist.`, 'info');
+                    }
+                    state.openModelPicker = null;
+                    render();
+                  });
+                  pop.appendChild(pBtn);
+                }
+                wrap.appendChild(pop);
+              }
+              table.appendChild(wrap);
             }
             group.appendChild(table);
+
+            if (!q && filtered.length > TOP_RECENT_MODELS) {
+              const toggleRow = document.createElement('div');
+              toggleRow.className = 'model-toggle-row';
+              const toggleBtn = document.createElement('button');
+              toggleBtn.type = 'button';
+              toggleBtn.className = 'button button-ghost';
+              toggleBtn.dataset.toggleModels = prov.provider_id;
+              toggleBtn.textContent = isExpanded
+                ? `Show top ${TOP_RECENT_MODELS}`
+                : `Show all (${filtered.length})`;
+              toggleBtn.addEventListener('click', () => {
+                state.expandedModelGroups[prov.provider_id] = !isExpanded;
+                state.openModelPicker = null;
+                render();
+              });
+              toggleRow.appendChild(toggleBtn);
+              group.appendChild(toggleRow);
+            }
           }
         }
         card.appendChild(group);
@@ -2363,6 +2620,15 @@ html, body {
       e.preventDefault();
       searchInput.focus();
       searchInput.select();
+    } else if (e.key === 'Escape' && state.openModelPicker) {
+      state.openModelPicker = null;
+      render();
+    }
+  });
+  document.addEventListener('click', () => {
+    if (state.openModelPicker) {
+      state.openModelPicker = null;
+      render();
     }
   });
 

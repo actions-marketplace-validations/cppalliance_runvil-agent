@@ -191,6 +191,7 @@ pub async fn discover_models(
 }
 
 async fn fetch_provider_models(entry: ProviderEntry, endpoint: Endpoint) -> ProviderModels {
+    let is_gemini = endpoint.dialect() == runvil_client::Dialect::Gemini;
     let client = match ProviderClient::new(endpoint)
         .map(|client| client.with_request_limits(VERIFY_TIMEOUT, MAX_MODELS_BYTES))
     {
@@ -201,7 +202,13 @@ async fn fetch_provider_models(entry: ProviderEntry, endpoint: Endpoint) -> Prov
     match client.fetch_route_models().await {
         Ok(infos) => {
             let mut models: Vec<DiscoveredModel> = infos.into_iter().map(to_discovered).collect();
-            models.sort_by(|a, b| a.slug.cmp(&b.slug));
+            // OpenAI and Anthropic already return models newest-first.
+            // Gemini omits creation dates, so sort by version/date heuristic.
+            if is_gemini {
+                models.sort_by(|a, b| {
+                    gemini_sort_key(&a.model_id).cmp(&gemini_sort_key(&b.model_id))
+                });
+            }
             ProviderModels {
                 provider_id: entry.id,
                 display_name: entry.display_name,
@@ -211,6 +218,94 @@ async fn fetch_provider_models(entry: ProviderEntry, endpoint: Endpoint) -> Prov
         }
         Err(err) => ProviderModels::failed(entry, err.message),
     }
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct GeminiSortKey<'a> {
+    tier: u8,
+    version: std::cmp::Reverse<(u32, u32)>,
+    date: std::cmp::Reverse<(u32, u32, u32)>,
+    id: &'a str,
+}
+
+fn gemini_sort_key(model_id: &str) -> GeminiSortKey<'_> {
+    let lower = model_id.to_ascii_lowercase();
+    let is_latest = lower.ends_with("-latest");
+    let version = extract_family_version(&lower);
+    let date = extract_embedded_date(&lower);
+    let tier = if is_latest && version.is_none() {
+        0
+    } else if version.is_some() || date.is_some() {
+        1
+    } else {
+        2
+    };
+    GeminiSortKey {
+        tier,
+        version: std::cmp::Reverse(version.unwrap_or((0, 0))),
+        date: std::cmp::Reverse(date.unwrap_or((0, 0, 0))),
+        id: model_id,
+    }
+}
+
+fn extract_family_version(lower: &str) -> Option<(u32, u32)> {
+    for part in lower.split('-') {
+        let (major_s, minor_s) = match part.split_once('.') {
+            Some((maj, min)) => (maj, Some(min)),
+            None => (part, None),
+        };
+        if major_s.is_empty() || major_s.len() > 2 || !major_s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let major = major_s.parse::<u32>().ok()?;
+        let minor = match minor_s {
+            Some(ms)
+                if !ms.is_empty() && ms.len() <= 2 && ms.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                ms.parse::<u32>().ok()?
+            }
+            Some(_) => continue,
+            None => 0,
+        };
+        return Some((major, minor));
+    }
+    None
+}
+
+fn extract_embedded_date(lower: &str) -> Option<(u32, u32, u32)> {
+    let parts: Vec<&str> = lower.split('-').collect();
+    for idx in 0..parts.len() {
+        let year_s = parts[idx];
+        if year_s.len() != 4 || !year_s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(year) = year_s.parse::<u32>() else {
+            continue;
+        };
+        if !(2020..=2100).contains(&year) {
+            continue;
+        }
+        let Some(&month_s) = parts.get(idx + 1) else {
+            continue;
+        };
+        if month_s.len() != 2 || !month_s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(month) = month_s.parse::<u32>() else {
+            continue;
+        };
+        if !(1..=12).contains(&month) {
+            continue;
+        }
+        let day = parts
+            .get(idx + 2)
+            .filter(|ds| ds.len() == 2 && ds.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|ds| ds.parse::<u32>().ok())
+            .filter(|&d| (1..=31).contains(&d))
+            .unwrap_or(0);
+        return Some((year, month, day));
+    }
+    None
 }
 
 fn to_discovered(info: ModelDescriptor) -> DiscoveredModel {
@@ -903,5 +998,32 @@ mod tests {
         ));
         assert!(!format!("{out:?}").contains("tok-secret"));
         task.await.unwrap();
+    }
+
+    #[test]
+    fn gemini_sort_key_orders_latest_and_higher_versions_first() {
+        let mut names = vec![
+            "gemini-2.5-flash-preview-tts",
+            "text-embedding-004",
+            "gemini-3.5-flash",
+            "gemini-4-carbon",
+            "gemini-3.1-pro-preview",
+            "gemini-flash-latest",
+            "gemini-3.6-flash",
+            "gemma-4-31b-it",
+            "gemini-2.5-pro-preview-2025-05-19",
+            "gemini-2.5-pro-preview-2025-06-05",
+        ];
+        names.sort_by(|a, b| super::gemini_sort_key(a).cmp(&super::gemini_sort_key(b)));
+        assert_eq!(names[0], "gemini-flash-latest");
+        assert_eq!(names[1], "gemini-4-carbon");
+        assert_eq!(names[2], "gemma-4-31b-it");
+        assert_eq!(names[3], "gemini-3.6-flash");
+        assert_eq!(names[4], "gemini-3.5-flash");
+        assert_eq!(names[5], "gemini-3.1-pro-preview");
+        assert_eq!(names[6], "gemini-2.5-pro-preview-2025-06-05");
+        assert_eq!(names[7], "gemini-2.5-pro-preview-2025-05-19");
+        assert_eq!(names[8], "gemini-2.5-flash-preview-tts");
+        assert_eq!(names[9], "text-embedding-004");
     }
 }
