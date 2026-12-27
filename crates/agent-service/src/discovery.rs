@@ -159,8 +159,12 @@ impl DaemonInfo {
     /// Returns the loopback MCP endpoint URL (`http://127.0.0.1:<port>/mcp`).
     #[must_use]
     pub fn mcp_url(&self) -> String {
-        format!("http://127.0.0.1:{}/mcp", self.port)
+        mcp_url_for_port(self.port)
     }
+}
+
+pub(crate) fn mcp_url_for_port(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/mcp")
 }
 
 /// Returns the user's home directory from `USERPROFILE` (Windows) or `HOME`.
@@ -389,16 +393,18 @@ fn write_and_sync(file: &mut fs::File, path: &Path, contents: &[u8]) -> Result<(
 fn rename_replacing(from: &Path, to: &Path) -> Result<(), std::io::Error> {
     #[cfg(windows)]
     {
-        for attempt in 0..4 {
+        let mut retries = 3;
+        loop {
             match fs::rename(from, to) {
-                Ok(()) => return Ok(()),
-                Err(err) if err.kind() == ErrorKind::PermissionDenied && attempt < 3 => {
+                Err(err) if err.kind() == ErrorKind::PermissionDenied && retries > 0 => {
+                    retries -= 1;
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
-                Err(err) => return Err(err),
+                result => return result,
             }
         }
     }
+    #[cfg(not(windows))]
     fs::rename(from, to)
 }
 

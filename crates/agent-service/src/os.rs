@@ -6,7 +6,9 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::discovery::{DaemonInfo, RUN_DIR_ENV, ServiceConfig, build_serve_args};
+use crate::discovery::{
+    DaemonInfo, RUN_DIR_ENV, ServiceConfig, build_serve_args, mcp_url_for_port,
+};
 use crate::error::ServiceError;
 use crate::lifecycle::read_live_daemon;
 use crate::probe::HealthSnapshot;
@@ -180,7 +182,7 @@ pub async fn service_status(config: &ServiceConfig) -> Result<ServiceStatus, Ser
     };
 
     let mcp_url = daemon.as_ref().map_or_else(
-        || format!("http://127.0.0.1:{}/mcp", config.effective_port()),
+        || mcp_url_for_port(config.effective_port()),
         DaemonInfo::mcp_url,
     );
 
@@ -216,8 +218,9 @@ pub async fn service_status(config: &ServiceConfig) -> Result<ServiceStatus, Ser
 /// only the loopback HTTP MCP URL (`http://127.0.0.1:<port>/mcp`).
 #[must_use]
 pub fn cursor_http_mcp_snippet(port: u16) -> String {
+    let url = mcp_url_for_port(port);
     format!(
-        "{{\n  \"mcpServers\": {{\n    \"runvil\": {{\n      \"url\": \"http://127.0.0.1:{port}/mcp\"\n    }}\n  }}\n}}"
+        "{{\n  \"mcpServers\": {{\n    \"runvil\": {{\n      \"url\": \"{url}\"\n    }}\n  }}\n}}"
     )
 }
 
@@ -831,12 +834,12 @@ mod tests {
 
     #[test]
     fn cursor_http_mcp_snippet_contains_only_http_entry() {
-        let snippet = cursor_http_mcp_snippet(8190);
+        let snippet = cursor_http_mcp_snippet(8201);
         let parsed: serde_json::Value =
             serde_json::from_str(&snippet).expect("snippet must be valid JSON");
         let servers = parsed["mcpServers"].as_object().expect("mcpServers object");
         assert_eq!(servers.len(), 1);
-        assert_eq!(servers["runvil"]["url"], "http://127.0.0.1:8190/mcp");
+        assert_eq!(servers["runvil"]["url"], "http://127.0.0.1:8201/mcp");
     }
 
     #[test]
