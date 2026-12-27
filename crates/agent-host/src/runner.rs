@@ -320,9 +320,11 @@ pub enum HostError {
         /// Configured timeout in seconds.
         seconds: u64,
     },
-    /// Run was interrupted by `SIGINT` or `SIGTERM`.
+    /// An OS signal or explicit cancellation stopped the run. Once cancellation
+    /// wins, the caller receives this error even if the run completes during
+    /// the cleanup grace period. The journal keeps that completed result.
     Interrupted {
-        /// Signal name (`"SIGINT"` or `"SIGTERM"`).
+        /// `"SIGINT"`, `"SIGTERM"` or `"CANCEL"` for [`RunCancel::cancel`].
         signal: &'static str,
     },
 }
@@ -479,6 +481,15 @@ struct SharedHooks {
     runtime: SharedRuntime,
     cancel: Option<RunCancel>,
     progress: Option<RunProgress>,
+}
+
+impl SharedHooks {
+    fn check_cancel(&self) -> Result<(), HostError> {
+        if self.cancel.as_ref().is_some_and(RunCancel::is_canceled) {
+            return Err(HostError::Interrupted { signal: "CANCEL" });
+        }
+        Ok(())
+    }
 }
 
 struct ExecEnv {
@@ -675,6 +686,30 @@ fn request_redactor(request: &RunRequest, hooks: &SharedHooks) -> Redactor {
     redactor
 }
 
+async fn replay_preflight(
+    request: &mut RunRequest,
+    runtime: &SharedRuntime,
+) -> Result<Option<(journal::ReplayPreflight, JournalPathGuard)>, HostError> {
+    let Some(spec) = request.journal.replay.clone() else {
+        return Ok(None);
+    };
+    let path = journal::resolve_journal_path(request.journal.journal.as_deref());
+    let guard = runtime
+        .acquire_journal_path(&path)
+        .map_err(|source| HostError::Journal {
+            code: "journal.in_use",
+            source: Box::new(source),
+        })?;
+    request.journal.journal = Some(path);
+    let preflight = journal::load_replay_preflight(
+        request.journal.journal.as_deref(),
+        spec,
+        request.prompt.is_some(),
+    )
+    .await?;
+    Ok(Some((preflight, guard)))
+}
+
 async fn prepare_host_and_env(
     mut request: RunRequest,
     mut hooks: SharedHooks,
@@ -686,42 +721,17 @@ async fn prepare_host_and_env(
         .as_ref()
         .map_or_else(String::new, |p| p.to_string_lossy().into_owned());
 
+    if let Err(kind) = hooks.check_cancel() {
+        return Err(HostFailure::new(kind, redactor, initial_display, offline));
+    }
     if let Err(error) = hooks.runtime.check_scope() {
         return Err(parse_failure(error, redactor, initial_display, offline));
     }
-    let (mut replay_preflight, replay_guard) = match request.journal.replay.clone() {
-        Some(spec) => {
-            let jpath = journal::resolve_journal_path(request.journal.journal.as_deref());
-            let guard = match hooks.runtime.acquire_journal_path(&jpath) {
-                Ok(g) => Some(g),
-                Err(source) => {
-                    return Err(HostFailure::new(
-                        HostError::Journal {
-                            code: "journal.in_use",
-                            source: Box::new(source),
-                        },
-                        redactor,
-                        initial_display,
-                        offline,
-                    ));
-                }
-            };
-            request.journal.journal = Some(jpath);
-            match journal::load_replay_preflight(
-                request.journal.journal.as_deref(),
-                spec,
-                request.prompt.is_some(),
-            )
-            .await
-            {
-                Ok(pre) => (Some(pre), guard),
-                Err(kind) => {
-                    return Err(HostFailure::new(kind, redactor, initial_display, offline));
-                }
-            }
-        }
-        None => (None, None),
-    };
+    let (mut replay_preflight, replay_guard) =
+        match replay_preflight(&mut request, &hooks.runtime).await {
+            Ok(pair) => pair.unzip(),
+            Err(kind) => return Err(HostFailure::new(kind, redactor, initial_display, offline)),
+        };
 
     let mut archived = replay_preflight
         .as_mut()
@@ -767,6 +777,9 @@ async fn prepare_host_and_env(
         Err(kind) => return Err(HostFailure::new(kind, redactor, prompt_display, offline)),
     };
 
+    if let Err(kind) = hooks.check_cancel() {
+        return Err(HostFailure::new(kind, redactor, prompt_display, offline));
+    }
     assemble_host(
         request,
         discovery,
@@ -1222,6 +1235,7 @@ async fn build_run_setup(
         routing.resources()
     }
     .map_err(|error| plugin_failure(vec![error], Some(&env.assets.discovery)))?;
+    env.hooks.check_cancel()?;
     if let Some(session) = &env.jstate.session {
         let metadata = metadata::snapshot(env);
         session
@@ -1231,6 +1245,7 @@ async fn build_run_setup(
                 source: Box::new(source),
             })?;
     }
+    env.hooks.check_cancel()?;
     let trace_recorder = open_trace_recorder(
         env,
         parsed.frontmatter().name(),
@@ -2569,6 +2584,53 @@ mod tests {
             .await
             .expect("events");
         assert_eq!(events["events"]["returned"], 2);
+    }
+
+    #[tokio::test]
+    async fn canceled_replay_skips_journal_and_preserves_trace() {
+        let dir = TempDir::new().unwrap();
+        let journal = dir.path().join("test.db");
+        let trace = dir.path().join("test.jsonl");
+        let mut request = RunRequest::source(
+            "---\nname: test\ndescription: Test\nrunvil: 0\n---\n\n## Run\n\n```lua\nreturn 'ok'\n```\n",
+        );
+        request.model.offline = true;
+        request.plugins.no_default = true;
+        request.journal.journal = Some(journal.clone());
+        let runtime = SharedRuntime::new();
+        let RunOutcome::Completed {
+            run_id: Some(id), ..
+        } = runtime.execute(request.clone()).await.unwrap()
+        else {
+            panic!("expected a recording");
+        };
+        request.origin = Origin::File;
+        request.prompt = None;
+        request.journal.replay = Some(ReplaySpec {
+            parent_run_id: id,
+            fork_point: ForkPoint::PauseOrEnd,
+        });
+        fs::write(&trace, "keep").unwrap();
+        request.trace = Some(TraceTarget::File(trace.clone()));
+        let cancel = RunCancel::new();
+        cancel.cancel();
+        // Cancellation must win even before admission to the journal.
+        let held = runtime.acquire_journal_path(&journal).unwrap();
+        for guard in [Some(held), None] {
+            let err = execute_shared(request.clone(), &runtime, cancel.clone(), None)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err.kind(),
+                HostError::Interrupted { signal: "CANCEL" }
+            ));
+            drop(guard);
+        }
+        assert_eq!(fs::read_to_string(trace).unwrap(), "keep");
+        let runs = crate::inspect::list_runs_json(Some(&journal), &Redactor::default())
+            .await
+            .unwrap();
+        assert_eq!(runs.as_array().unwrap().len(), 1);
     }
 
     #[tokio::test]
