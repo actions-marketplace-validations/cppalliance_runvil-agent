@@ -727,7 +727,16 @@ async fn prepare_host_and_env(
             .start(request.plugins.clone(), request.model.clone(), startup)
             .await
             .map_err(|error| {
-                parse_failure(error, redactor.clone(), initial_display.clone(), offline)
+                if error.code == ErrorCode::PluginLoadFailed {
+                    HostFailure::new(
+                        plugin_failure(vec![error], None),
+                        redactor.clone(),
+                        initial_display.clone(),
+                        offline,
+                    )
+                } else {
+                    parse_failure(error, redactor.clone(), initial_display.clone(), offline)
+                }
             })?;
         hooks.runtime.add_startup_secrets(&mut redactor);
     }
@@ -2605,18 +2614,13 @@ mod tests {
         assert_eq!(events["events"]["returned"], 2);
     }
 
-    #[tokio::test]
-    async fn canceled_replay_skips_journal_and_preserves_trace() {
-        let dir = TempDir::new().unwrap();
-        let journal = dir.path().join("test.db");
-        let trace = dir.path().join("test.jsonl");
+    async fn recorded_replay(runtime: &SharedRuntime, journal: &Path) -> RunRequest {
         let mut request = RunRequest::source(
             "---\nname: test\ndescription: Test\nrunvil: 0\n---\n\n## Run\n\n```lua\nreturn 'ok'\n```\n",
         );
         request.model.offline = true;
         request.plugins.no_default = true;
-        request.journal.journal = Some(journal.clone());
-        let runtime = SharedRuntime::new();
+        request.journal.journal = Some(journal.into());
         let RunOutcome::Completed {
             run_id: Some(id), ..
         } = runtime.execute(request.clone()).await.unwrap()
@@ -2629,6 +2633,31 @@ mod tests {
             parent_run_id: id,
             fork_point: ForkPoint::PauseOrEnd,
         });
+        request
+    }
+
+    #[tokio::test]
+    async fn replay_startup_reports_missing_plugin_with_its_path() {
+        let dir = TempDir::new().unwrap();
+        let runtime = SharedRuntime::new().with_run_credentials(true, None);
+        let mut request = recorded_replay(&runtime, &dir.path().join("test.db")).await;
+        let missing = dir.path().join("missing-plugin");
+        request.plugins.files.push(missing.clone());
+        let failure = runtime.execute(request).await.unwrap_err();
+        let HostError::Plugin { error, notes, .. } = failure.kind() else {
+            panic!("expected a plugin failure: {failure:?}");
+        };
+        assert_eq!(error.code, ErrorCode::PluginLoadFailed);
+        assert!(notes.contains(&("plugin", missing.to_string_lossy().into_owned())));
+    }
+
+    #[tokio::test]
+    async fn canceled_replay_skips_journal_and_preserves_trace() {
+        let dir = TempDir::new().unwrap();
+        let journal = dir.path().join("test.db");
+        let trace = dir.path().join("test.jsonl");
+        let runtime = SharedRuntime::new();
+        let mut request = recorded_replay(&runtime, &journal).await;
         fs::write(&trace, "keep").unwrap();
         request.trace = Some(TraceTarget::File(trace.clone()));
         let cancel = RunCancel::new();
