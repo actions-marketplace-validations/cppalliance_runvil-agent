@@ -216,9 +216,18 @@ impl Diagnostic {
                 notes,
                 extra_facts,
             ),
-            HostError::Runtime { error, notes } => {
-                from_runvil_error(error, Stage::Runtime, offline, prompt_display, notes, &[])
-            }
+            HostError::Runtime {
+                error,
+                notes,
+                extra_facts,
+            } => from_runvil_error(
+                error,
+                Stage::Runtime,
+                offline,
+                prompt_display,
+                notes,
+                extra_facts,
+            ),
             HostError::Journal { code, source } => Self::from_journal_error(code, source),
             HostError::JournalNotFound(path) => Self::journal_not_found(path),
             HostError::TimedOut { seconds } => Self::new(

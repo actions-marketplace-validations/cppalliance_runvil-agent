@@ -305,6 +305,8 @@ pub enum HostError {
         error: Box<Error>,
         /// Extra diagnostic notes (`installed_packs`, `searched_plugin_dirs`).
         notes: Vec<(&'static str, String)>,
+        /// Structured JSON facts for the same diagnostic.
+        extra_facts: Vec<(&'static str, Value)>,
     },
     /// SQLite journal open, read, fork, or export failure.
     Journal {
@@ -868,6 +870,7 @@ async fn assemble_host(
                 HostError::Runtime {
                     error: Box::new(with_fact(err, ErrorFact::Reason, "host_init")),
                     notes: Vec::new(),
+                    extra_facts: Vec::new(),
                 },
                 redactor,
                 discovery.prompt_display,
@@ -967,6 +970,7 @@ async fn discover_all(
             "host_init",
         )),
         notes: Vec::new(),
+        extra_facts: Vec::new(),
     })?
 }
 
@@ -1002,6 +1006,7 @@ async fn prepare_journal_state(
                 "host_parse",
             )),
             notes: Vec::new(),
+            extra_facts: Vec::new(),
         })?
         .map_err(|error| enrich_parse_error(error, discovery, &[], &[]))?;
 
@@ -1168,6 +1173,7 @@ async fn parse_with_host(
                     "host_parse",
                 )),
                 notes: Vec::new(),
+                extra_facts: Vec::new(),
             })?;
     parsed_result.map_err(|error| {
         let installed_packs = collect_pack_fqns(host);
@@ -1255,6 +1261,7 @@ async fn build_run_setup(
     .map_err(|error| HostError::Runtime {
         error: Box::new(error),
         notes: Vec::new(),
+        extra_facts: Vec::new(),
     })?;
 
     if let Some(ref session) = env.jstate.session {
@@ -1494,6 +1501,7 @@ async fn finalize_report(
             .map_err(|error| HostError::Runtime {
                 error: Box::new(error),
                 notes: Vec::new(),
+                extra_facts: Vec::new(),
             })?;
         None
     } else {
@@ -1640,6 +1648,7 @@ fn enrich_runtime_error(error: Error, host: &Host, assets: &PreparedAssets) -> H
     HostError::Runtime {
         error: Box::new(error),
         notes,
+        extra_facts,
     }
 }
 
@@ -1778,6 +1787,44 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[tokio::test]
+    async fn unbound_runtime_tool_keeps_structured_plugin_facts() {
+        let dir = TempDir::new().unwrap();
+        let prompt = dir.path().join("test.md");
+        fs::write(
+            &prompt,
+            "---\nname: test\ndescription: Test\nrunvil: 0\n---\n",
+        )
+        .unwrap();
+        let mut request = test_request(prompt);
+        request.model.offline = true;
+        request.plugins.dirs.push(dir.path().into());
+        let hooks = SharedHooks {
+            runtime: SharedRuntime::new(),
+            cancel: None,
+            progress: None,
+        };
+        let (host, env) = prepare_host_and_env(request, hooks).await.unwrap();
+        let error = Error::specific(ErrorCode::UnboundTool, "missing tool");
+        let kind = enrich_runtime_error(error, &host, &env.assets);
+        let failure = HostFailure::new(kind, env.redactor, "test.md".into(), true);
+        let diag = crate::Diagnostic::from_host_failure(&failure);
+        let payload = diag.to_json_value(failure.redactor());
+        assert_eq!(
+            payload["facts"]["installed_packs"],
+            json!(collect_pack_fqns(&host))
+        );
+        assert!(!env.assets.searched_plugin_dirs.is_empty());
+        assert_eq!(
+            payload["facts"]["searched_plugin_dirs"],
+            json!(env.assets.searched_plugin_dirs)
+        );
+        assert!(
+            diag.render_text(failure.redactor())
+                .contains("installed_packs: ")
+        );
+    }
 
     #[tokio::test]
     async fn runs_model_free_prompt_with_inline_input_and_check_mode() {

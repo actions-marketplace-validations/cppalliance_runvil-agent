@@ -313,6 +313,7 @@ async fn open_journal_creating_dir(path: &Path) -> Result<Journal, HostError> {
             return Err(HostError::Runtime {
                 error: Box::new(err),
                 notes: Vec::new(),
+                extra_facts: Vec::new(),
             });
         }
     }
