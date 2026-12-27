@@ -321,7 +321,11 @@ async fn call_daemon_distinguishes_missing_daemon_from_lost_reply() {
                     return;
                 }
                 _ => {
-                    let _ = stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n");
+                    // Each mock connection handles one request. The next POST
+                    // must reach the handler before we simulate a lost reply.
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 202 Accepted\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    );
                     return;
                 }
             }
