@@ -72,6 +72,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: runner.os != 'Windows' || runner.environment != 'self-hosted' || steps.win-toolchain.outputs.install == 'true'
       - uses: Swatinem/rust-cache@v2
+        if: runner.os != 'Windows' || runner.environment != 'self-hosted'
       - name: Build test targets
         run: cargo test --locked --workspace --all-targets --all-features --no-run
       - name: Run tests
@@ -151,6 +152,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: runner.os != 'Windows' || runner.environment != 'self-hosted' || steps.win-toolchain.outputs.install == 'true'
       - uses: Swatinem/rust-cache@v2
+        if: runner.os != 'Windows' || runner.environment != 'self-hosted'
         with:
           key: installer-smoke-${{ matrix.target }}
       - name: Build runvil binary

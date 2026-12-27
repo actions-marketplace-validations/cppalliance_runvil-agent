@@ -50,6 +50,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: runner.os != 'Windows' || runner.environment != 'self-hosted' || steps.win-toolchain.outputs.install == 'true'
       - uses: Swatinem/rust-cache@v2
+        if: runner.os != 'Windows' || runner.environment != 'self-hosted'
         with:
           key: native-replay
       - name: Provision the pinned Plugin's CPU library and public model
