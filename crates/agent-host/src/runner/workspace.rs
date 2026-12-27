@@ -330,6 +330,7 @@ impl SharedRuntime {
         }
         if let Some(app) = self.application.as_deref().filter(|app| app.live) {
             let mut snapshot = app.model.clone();
+            snapshot.offline = false;
             snapshot.role_models = options.role_models;
             snapshot.model = options.model;
             if snapshot.model.is_some() || app.model.model.is_some() {
@@ -399,9 +400,13 @@ impl SharedRuntime {
 
     /// Resolve credentials and install trusted Plugins once, before serving jobs.
     /// Select [`Startup::Offline`] for checks and complete recorded playback.
-    /// Run-specific role and model overrides stay on the execution request.
+    /// Startup ignores `model.model` and `model.role_models`. It captures
+    /// `RUNVIL_MODEL` and stored roles as defaults. Set overrides on each
+    /// [`RunRequest`] so they apply only to that execution.
+    ///
     /// # Errors
-    /// No application is published on a store or installation error.
+    /// Rejects a second start, offline model options with live or continuation
+    /// startup, and errors from the credential store or Plugin installation.
     pub async fn start(
         mut self,
         plugins: PluginOptions,
@@ -410,6 +415,12 @@ impl SharedRuntime {
     ) -> Result<Self, Error> {
         if self.application.is_some() {
             return Err(error("application already started"));
+        }
+        if startup != Startup::Offline && model.offline {
+            return Err(Error::setup(
+                "startup",
+                "offline model options require offline startup",
+            ));
         }
         model.model = broker::non_empty_env("RUNVIL_MODEL");
         model.role_models.clear();

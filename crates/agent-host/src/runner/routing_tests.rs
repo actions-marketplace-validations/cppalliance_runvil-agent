@@ -43,6 +43,29 @@ pub(super) fn isolated_test(name: &str, vars: &[(&str, &str)]) -> bool {
     false
 }
 
+#[tokio::test]
+async fn offline_model_options_require_offline_startup() {
+    let plugins = PluginOptions {
+        no_default: true,
+        ..Default::default()
+    };
+    let options = ModelOptions {
+        offline: true,
+        ..Default::default()
+    };
+    for mode in [Startup::Live, Startup::Continuation] {
+        let err = SharedRuntime::new()
+            .start(plugins.clone(), options.clone(), mode)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("offline startup"));
+    }
+    SharedRuntime::new()
+        .start(plugins, options, Startup::Offline)
+        .await
+        .unwrap();
+}
+
 #[test]
 fn environment_endpoint_uses_configured_key() {
     if isolated(
