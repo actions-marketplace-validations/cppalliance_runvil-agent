@@ -69,15 +69,20 @@ pub async fn run_stdio_bridge(options: BridgeOptions) -> Result<(), McpError> {
 }
 
 async fn resolve_target_url(options: &BridgeOptions) -> Result<String, McpError> {
-    crate::server::validate_idle_timeout(options.idle_timeout_secs)?;
+    crate::server::validate_launch(options.idle_timeout_secs, options.search_rps)?;
     if let Some(ref explicit) = options.url {
         let trimmed = explicit.trim();
-        if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-            return Err(McpError::Config(format!(
-                "invalid MCP URL `{trimmed}` (expected http:// or https://)"
-            )));
+        if let Some((_, authority)) = trimmed.split_once("://")
+            && !authority.starts_with('/')
+            && let Ok(url) = reqwest::Url::parse(trimmed)
+            && matches!(url.scheme(), "http" | "https")
+            && url.has_host()
+        {
+            return Ok(url.into());
         }
-        return Ok(trimmed.to_owned());
+        return Err(McpError::Config(
+            "invalid MCP URL (expected http:// or https:// with a host)".into(),
+        ));
     }
 
     let dir = options.run_dir.clone().unwrap_or_else(run_dir);
@@ -209,6 +214,37 @@ mod tests {
     use super::*;
 
     type TestError = Box<dyn std::error::Error + Send + Sync>;
+
+    #[tokio::test]
+    async fn validate_url_and_rate_even_with_an_explicit_target() {
+        let mut options = BridgeOptions::default();
+        for url in [
+            "http://",
+            "https:///mcp",
+            "http:host",
+            "ftp://host",
+            "https://host:invalid",
+        ] {
+            options.url = Some(url.into());
+            assert!(
+                matches!(resolve_target_url(&options).await, Err(McpError::Config(_))),
+                "{url}"
+            );
+        }
+        options.url = Some(" https://localhost:8123/mcp ".into());
+        for rate in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            options.search_rps = Some(rate);
+            assert!(
+                matches!(resolve_target_url(&options).await, Err(McpError::Config(_))),
+                "{rate}"
+            );
+        }
+        options.search_rps = Some(1.0);
+        assert_eq!(
+            resolve_target_url(&options).await.unwrap(),
+            "https://localhost:8123/mcp"
+        );
+    }
 
     #[tokio::test]
     async fn zero_idle_timeout_fails_before_discovery() {

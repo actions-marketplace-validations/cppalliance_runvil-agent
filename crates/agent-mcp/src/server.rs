@@ -162,9 +162,15 @@ impl DaemonState {
     }
 }
 
-pub(crate) fn validate_idle_timeout(seconds: Option<u64>) -> Result<(), McpError> {
-    if seconds == Some(0) {
+pub(crate) fn validate_launch(
+    idle_timeout_secs: Option<u64>,
+    search_rps: Option<f64>,
+) -> Result<(), McpError> {
+    if idle_timeout_secs == Some(0) {
         return Err(McpError::Config("Idle timeout must be positive.".into()));
+    }
+    if let Some(rps) = search_rps {
+        runvil_client::RateLimit::per_second(rps).map_err(|err| McpError::Config(err.message))?;
     }
     Ok(())
 }
@@ -176,10 +182,7 @@ pub(crate) fn validate_idle_timeout(seconds: Option<u64>) -> Result<(), McpError
 /// Returns [`McpError`] if binding `127.0.0.1:<port>` or writing `daemon.json`
 /// fails.
 pub async fn start_server(options: ServeOptions) -> Result<ServerHandle, McpError> {
-    validate_idle_timeout(options.idle_timeout_secs)?;
-    if let Some(rps) = options.search_rps {
-        runvil_client::RateLimit::per_second(rps).map_err(|err| McpError::Config(err.message))?;
-    }
+    validate_launch(options.idle_timeout_secs, options.search_rps)?;
 
     let listener = TcpListener::bind(("127.0.0.1", options.port)).await?;
     let addr = listener.local_addr()?;
