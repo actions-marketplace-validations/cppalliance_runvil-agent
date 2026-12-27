@@ -559,6 +559,7 @@ mod tests {
     ) -> Error {
         let model = broker.model_selection().selected_model.unwrap();
         let mut reply = broker.infer(InferenceRequest::prompt(model, "hi"), None);
+        let mut paused = false;
         let serve = async {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
@@ -580,17 +581,27 @@ mod tests {
                 .read_exact(&mut vec![0; length.unwrap()])
                 .await
                 .unwrap();
-            tokio::time::sleep(Duration::from_secs(delay)).await;
+            // A paused clock can jump to the client deadline while the OS
+            // still has loopback I/O pending. Simulate only the server delay.
+            if delay != 0 {
+                tokio::time::pause();
+                paused = true;
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+            }
             stream.write_all(response).await.unwrap();
             stream
         };
-        tokio::select! {
+        let error = tokio::select! {
             result = &mut reply => result.unwrap_err(),
             _stream = serve => reply.await.unwrap_err(),
+        };
+        if paused {
+            tokio::time::resume();
         }
+        error
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn fresh_and_deferred_keep_agent_limits_and_recovery_facts() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let resolved = runvil_keys::KeyStore::in_memory()
