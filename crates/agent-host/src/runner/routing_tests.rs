@@ -53,7 +53,7 @@ async fn startup_redaction_precedes_replay_and_is_private_to_each_job() {
     }
     let dir = TempDir::new().unwrap();
     let key = "opaque-startup-value";
-    runvil_keys::KeyStore::open_vault_only(dir.path().into())
+    runvil_host::keys::KeyStore::open_vault_only(dir.path().into())
         .set("gemini", key)
         .unwrap();
     let runtime = SharedRuntime::new()
@@ -137,7 +137,7 @@ fn environment_provider_key_overrides_configured_key() {
 }
 
 fn check_provider_key(expected: &str) {
-    let store = runvil_keys::KeyStore::in_memory();
+    let store = runvil_host::keys::KeyStore::in_memory();
     store.set("openai", "stored-test-key").unwrap();
     for no_keyring in [false, true] {
         let mut request = RunRequest::default();
@@ -172,7 +172,7 @@ fn check_provider_key(expected: &str) {
 #[test]
 fn fresh_runs_require_a_direct_selection_only_when_live() {
     let mut options = ModelOptions {
-        endpoints: runvil_keys::KeyStore::in_memory()
+        endpoints: runvil_host::keys::KeyStore::in_memory()
             .resolver()
             .environment_only()
             .with_environment(|_| None)
@@ -239,7 +239,7 @@ async fn full_playback_describes_current_selections_without_opening_the_vault() 
     request.journal.journal = Some(dir.path().join("catalog.db"));
     request.model.model = Some("unsloth/original".into());
     request
-        .resolve_credentials(&runvil_keys::KeyStore::in_memory(), true)
+        .resolve_credentials(&runvil_host::keys::KeyStore::in_memory(), true)
         .unwrap();
     let RunOutcome::Completed {
         run_id: Some(parent_run_id),
@@ -286,7 +286,7 @@ async fn replay_and_fresh_runs_share_workspace_and_request_precedence() {
         ..Default::default()
     };
     options
-        .resolve_credentials(&runvil_keys::KeyStore::in_memory(), true)
+        .resolve_credentials(&runvil_host::keys::KeyStore::in_memory(), true)
         .unwrap();
     let runtime = SharedRuntime::new()
         .start(
@@ -351,7 +351,7 @@ fn direct_search_captures_the_environment_before_stored_brave_settings() {
     ) {
         return;
     }
-    let store = runvil_keys::KeyStore::in_memory();
+    let store = runvil_host::keys::KeyStore::in_memory();
     store.set("brave", "saved-brave-key").unwrap();
     store
         .set_base_url("brave", Some("https://saved.invalid"))
@@ -479,10 +479,10 @@ fn resolve_credentials_with_preserves_brave_intent_precedence_and_single_snapsho
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct CountingBackend {
-        inner: runvil_keys::KeyStore,
+        inner: runvil_host::keys::KeyStore,
         reads: AtomicUsize,
     }
-    impl runvil_keys::KeyBackend for CountingBackend {
+    impl runvil_host::keys::KeyBackend for CountingBackend {
         fn get_bytes(&self, account: &str) -> Result<Option<Vec<u8>>, Error> {
             self.reads.fetch_add(1, Ordering::Relaxed);
             let _ = (self.inner.storage_kind(), account);
@@ -496,7 +496,7 @@ fn resolve_credentials_with_preserves_brave_intent_precedence_and_single_snapsho
         }
     }
 
-    let store = runvil_keys::KeyStore::in_memory();
+    let store = runvil_host::keys::KeyStore::in_memory();
     store.set("brave", "saved-brave").unwrap();
     store
         .set_base_url("brave", Some("https://saved.invalid/res/v1"))
@@ -514,10 +514,10 @@ fn resolve_credentials_with_preserves_brave_intent_precedence_and_single_snapsho
 
     // Invalid URL + env key fails locally even in environment-only mode.
     let counting = Arc::new(CountingBackend {
-        inner: runvil_keys::KeyStore::in_memory(),
+        inner: runvil_host::keys::KeyStore::in_memory(),
         reads: AtomicUsize::new(0),
     });
-    let counting_store = runvil_keys::KeyStore::with_backend(counting.clone());
+    let counting_store = runvil_host::keys::KeyStore::with_backend(counting.clone());
     let mut env_bad = ModelOptions::default();
     let err = env_bad
         .resolve_credentials_with(&counting_store, true, |name| match name {

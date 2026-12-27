@@ -7,9 +7,11 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
-use harness_client::{DEFAULT_BRAVE_BASE_URL, RateLimit, WebSearchResource};
-use runvil::harness::RunModels;
-use runvil_client::{Broker, BrokerConfig, BrokerPool, Endpoint};
+use runvil_harness::harness::RunModels;
+use runvil_host::client::{
+    Broker, BrokerConfig, BrokerPool, DEFAULT_BRAVE_BASE_URL, Endpoint, RateLimit,
+    WebSearchResource,
+};
 use runvil_types::{
     Error, ErrorCode, ErrorFact, InferenceBroker, ModelId, ModelRole, OfflineBroker, SecretString,
     with_fact,
@@ -75,7 +77,7 @@ impl ModelOptions {
 
     pub(super) fn resolve_credentials(
         &mut self,
-        store: &runvil_keys::KeyStore,
+        store: &runvil_host::keys::KeyStore,
         no_keyring: bool,
     ) -> Result<(), Error> {
         self.resolve_credentials_with(store, no_keyring, non_empty_env)
@@ -83,7 +85,7 @@ impl ModelOptions {
 
     pub(super) fn resolve_credentials_with(
         &mut self,
-        store: &runvil_keys::KeyStore,
+        store: &runvil_host::keys::KeyStore,
         no_keyring: bool,
         read_env: impl Fn(&str) -> Option<String>,
     ) -> Result<(), Error> {
@@ -371,7 +373,7 @@ pub(super) fn direct_parts(slug: &str) -> Option<(&str, &str)> {
 }
 
 fn canonical_server(id: &str) -> &str {
-    runvil_keys::catalog()
+    runvil_host::keys::catalog()
         .iter()
         .find(|entry| {
             entry
@@ -409,7 +411,7 @@ pub(super) fn snapshot_endpoints<'a>(
             .iter()
             .any(|ep| canonical_server(ep.id()).eq_ignore_ascii_case(id))
             && !invalid_url(options, id)
-            && let Some(spec) = harness_client::provider_by_name(id)
+            && let Some(spec) = runvil_host::client::provider_by_name(id)
         {
             let key = non_empty_env(&spec.key_env)
                 .map(SecretString::new)
@@ -604,7 +606,7 @@ mod tests {
     #[tokio::test]
     async fn fresh_and_deferred_keep_agent_limits_and_recovery_facts() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let resolved = runvil_keys::KeyStore::in_memory()
+        let resolved = runvil_host::keys::KeyStore::in_memory()
             .resolver()
             .environment_only()
             .with_environment(|key| match key {
@@ -674,7 +676,7 @@ mod tests {
         let pool = BrokerPool::default();
         let default_broker = tokio::sync::Mutex::new(None);
         let mut options = ModelOptions {
-            endpoints: runvil_keys::KeyStore::in_memory()
+            endpoints: runvil_host::keys::KeyStore::in_memory()
                 .resolver()
                 .environment_only()
                 .with_environment(|_| None)
@@ -724,7 +726,7 @@ mod tests {
     #[test]
     fn current_runpod_deployments_must_be_valid_and_unambiguous() {
         let mut options = ModelOptions {
-            endpoints: runvil_keys::KeyStore::in_memory()
+            endpoints: runvil_host::keys::KeyStore::in_memory()
                 .resolver()
                 .environment_only()
                 .with_environment(|name| (name == "RUNPOD_API_KEY").then(|| "key".to_owned()))

@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use agent_host::{InspectKind, InspectQuery, Redactor, inspect_run_json, list_runs_json};
-use runvil::harness::{Record, RecordKind, RunId};
+use runvil_harness::harness::{Record, RecordKind, RunId};
 use runvil_journal::{Journal, StoredRecord};
 use serde_json::{Value, json};
 use tempfile::TempDir;

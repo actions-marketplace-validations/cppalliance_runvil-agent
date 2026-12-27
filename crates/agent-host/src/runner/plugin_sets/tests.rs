@@ -7,7 +7,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::plugins::PluginTier;
 
-fn has_pack(set: &runvil::PluginSet, name: &str) -> bool {
+fn has_pack(set: &runvil_harness::PluginSet, name: &str) -> bool {
     set.packs().any(|pack| *pack.fqn == *name)
 }
 
@@ -159,11 +159,12 @@ fn rejected_selections_keep_loads_without_pinning_any_versions() {
     let (_, approved) = other.host_for(&clean).unwrap();
     assert_eq!(approved.active.len(), 5);
     assert!(
-        approved
-            .set
-            .help(&[runvil::HelpScope::from("web/search")])
-            .unwrap()
-            .contains("web/search")
+        runvil_harness::help(
+            &approved.set,
+            &[runvil_harness::HelpScope::from("web/search")]
+        )
+        .unwrap()
+        .contains("web/search")
     );
 
     let only = Selection {

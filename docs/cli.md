@@ -67,7 +67,7 @@ For a custom Responses service, register its API root with `--dialect openai-res
 
 Loopback requests can omit keys. Set `UNSLOTH_BASE_URL` to the API root (e.g. `http://127.0.0.1:9999/v1`) for another port or keyless discovery.
 
-Built-in direct provider prefixes (from `providers.toml` in `runvil-keys`):
+Built-in direct provider prefixes (from `providers.toml` in Core's `host-keys`):
 
 | Prefix | Env Var |
 |---|---|

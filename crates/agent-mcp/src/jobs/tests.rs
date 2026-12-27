@@ -2,7 +2,7 @@
 
 use agent_host::{HostError, HostFailure, Redactor, RunOutcome};
 use rmcp::model::{TaskPayload, TaskStatus};
-use runvil::harness::RunId;
+use runvil_harness::harness::RunId;
 use runvil_journal::{BreakpointHit, StopCondition};
 use serde_json::json;
 use tokio::sync::Barrier;

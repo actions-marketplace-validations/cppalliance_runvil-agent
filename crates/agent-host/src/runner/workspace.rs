@@ -4,9 +4,9 @@ use super::{
     PluginSearchConfig, PromptDiscovery, Redactor, RunRequest, Selection, SharedRuntime, Startup,
     broker, default_user_plugin_dir, discover_plugins, sys,
 };
-use runvil::harness::PromptSet;
-use runvil::vfs::{Op, Policy, RealBackend, Verdict, VfsPath, VfsRef, Writability};
-use runvil_keys::KeyStore;
+use runvil_harness::harness::PromptSet;
+use runvil_harness::vfs::{Op, Policy, RealBackend, Verdict, VfsPath, VfsRef, Writability};
+use runvil_host::keys::KeyStore;
 use runvil_types::{BoxFuture, Error, ErrorCode, ErrorFact, SecretString, ToolId, with_fact};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -180,8 +180,8 @@ fn configured_servers(
         });
     };
     let store = match &policy.vault {
-        Some(dir) => runvil_keys::KeyStore::open_vault_only(dir.clone()),
-        None => runvil_keys::KeyStore::open_default(),
+        Some(dir) => runvil_host::keys::KeyStore::open_vault_only(dir.clone()),
+        None => runvil_host::keys::KeyStore::open_default(),
     };
     let resolved = store.resolve_mcp_servers()?;
     let mut resolved_servers = serde_json::Map::new();
@@ -590,7 +590,7 @@ impl Workspace {
                 builder = builder.mount(&format!("/{prefix}"), backend);
             }
         } else {
-            builder = builder.mount("/", runvil::vfs::MemoryBackend::default());
+            builder = builder.mount("/", runvil_harness::vfs::MemoryBackend::default());
         }
         Ok(Some(builder.build()))
     }
@@ -908,7 +908,7 @@ pub(super) fn grants(origin: &Origin) -> Value {
 }
 
 pub(super) struct Offline;
-impl runvil::harness::LiveServices for Offline {
+impl runvil_harness::harness::LiveServices for Offline {
     fn prepare_tool<'a>(&'a self, tool: &'a ToolId) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
             if tool.pack().to_string() == "mcp" || tool.to_string() == "web/search" {

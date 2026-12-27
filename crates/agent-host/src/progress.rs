@@ -4,8 +4,8 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use runvil::event::Event;
-use runvil::harness::{Record, RecordKind, RunId, RunMeta, RunRecorder, StopAt};
+use runvil_harness::event::Event;
+use runvil_harness::harness::{Record, RecordKind, RunId, RunMeta, RunRecorder, StopAt};
 use runvil_journal::RecordObserver;
 use runvil_types::{BoxFuture, Error};
 use serde::Serialize;

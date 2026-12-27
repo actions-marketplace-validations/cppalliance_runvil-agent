@@ -13,7 +13,7 @@ pub use recording::{export_recording, inspect_recording};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 
-use runvil::harness::{Record, RecordKind, RunId};
+use runvil_harness::harness::{Record, RecordKind, RunId};
 use runvil_journal::{
     Journal, MaterializedFiles, RunInfo, RunStatus, RunUsageReport, SectionSpan, StoredRecord,
 };

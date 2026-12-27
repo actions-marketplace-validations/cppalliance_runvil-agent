@@ -7,8 +7,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use runvil::PromptFinder;
-use runvil::harness::PromptSet;
+use runvil_harness::PromptFinder;
+use runvil_harness::harness::PromptSet;
 use runvil_types::{Error, ErrorCode, ErrorFact, make_failure_error, with_fact};
 
 use crate::discovery::{CanonicalDirs, list_files_with_ext, read_utf8_file};

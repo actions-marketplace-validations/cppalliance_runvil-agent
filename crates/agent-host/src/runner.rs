@@ -21,10 +21,10 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use runvil::harness::{RunId, RunRecorder};
-use runvil::vfs::{RealBackend, VfsRef};
-use runvil::{Harness, Host, Prompt, RunControl, RunReport, RunSetup};
-use runvil_client::{Broker, BrokerPool};
+use runvil_harness::harness::{RunId, RunRecorder};
+use runvil_harness::vfs::{RealBackend, VfsRef};
+use runvil_harness::{Harness, Host, Prompt, RunControl, RunReport, RunSetup};
+use runvil_host::client::{Broker, BrokerPool};
 use runvil_journal::{
     BreakpointHit, Journal, JournalError, Launch, RecordObserver, Session, TokenTotals,
 };
@@ -208,7 +208,7 @@ impl RunRequest {
     /// Returns a store error if settings or credentials cannot be resolved.
     pub fn resolve_credentials(
         &mut self,
-        store: &runvil_keys::KeyStore,
+        store: &runvil_host::keys::KeyStore,
         no_keyring: bool,
     ) -> Result<(), Error> {
         if self.check {
@@ -501,7 +501,7 @@ struct ExecEnv {
 }
 
 /// Renders Markdown documentation for `topics` (defaulting an empty slice to
-/// [`runvil::HelpScope::Index`]) over the Plugins configured by `plugins`.
+/// [`runvil_harness::HelpScope::Index`]) over the Plugins configured by `plugins`.
 ///
 /// # Errors
 /// Returns [`HostFailure`] if plugin discovery fails or any requested help
@@ -1227,7 +1227,7 @@ async fn build_run_setup(
         .as_ref()
         .is_some_and(|app| app.live)
     {
-        Ok(runvil::harness::HostResources::new())
+        Ok(runvil_harness::harness::HostResources::new())
     } else {
         routing.resources()
     }
@@ -1920,7 +1920,7 @@ mod tests {
         .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut req = test_request(prompt);
-        req.model.endpoints = runvil_keys::KeyStore::in_memory()
+        req.model.endpoints = runvil_host::keys::KeyStore::in_memory()
             .resolver()
             .environment_only()
             .with_environment(|_| None)
@@ -2121,7 +2121,7 @@ mod tests {
     #[test]
     fn direct_provider_slug_without_api_key_preserves_prose() {
         let options = ModelOptions {
-            endpoints: runvil_keys::KeyStore::in_memory()
+            endpoints: runvil_host::keys::KeyStore::in_memory()
                 .resolver()
                 .environment_only()
                 .with_environment(|_| None)
@@ -2152,7 +2152,7 @@ mod tests {
     #[test]
     fn endpoint_routes_keep_model_paths_and_local_ports() {
         let options = ModelOptions {
-            endpoints: runvil_keys::KeyStore::in_memory()
+            endpoints: runvil_host::keys::KeyStore::in_memory()
                 .resolver()
                 .environment_only()
                 .with_environment(|key| match key {
@@ -2271,7 +2271,7 @@ mod tests {
         req.journal.journal = Some(path.clone());
         let trace = temp.path().join("live.jsonl");
         req.trace = Some(TraceTarget::File(trace.clone()));
-        req.model.endpoints = runvil_keys::KeyStore::in_memory()
+        req.model.endpoints = runvil_host::keys::KeyStore::in_memory()
             .resolver()
             .environment_only()
             .with_environment(|k| match k {
@@ -2342,7 +2342,7 @@ mod tests {
 
     #[test]
     fn rejects_alias_collision_before_attaching_a_provider() {
-        let defaults = runvil_keys::KeyStore::in_memory()
+        let defaults = runvil_host::keys::KeyStore::in_memory()
             .resolver()
             .environment_only()
             .with_environment(|_| None)
@@ -2353,10 +2353,10 @@ mod tests {
             .into_iter()
             .find(|ep| ep.id() == "gemini")
             .unwrap();
-        let google = runvil_client::Endpoint::new(
+        let google = runvil_host::client::Endpoint::new(
             "google",
             Arc::clone(gemini.provider()),
-            runvil_client::BaseUrl::new("http://localhost:7890/v1").unwrap(),
+            runvil_host::client::BaseUrl::new("http://localhost:7890/v1").unwrap(),
             None,
         )
         .unwrap();
@@ -2374,7 +2374,7 @@ mod tests {
     #[test]
     fn refuses_ambiguous_runpod_deployments_even_for_stored_roles() {
         let options = ModelOptions {
-            endpoints: runvil_keys::KeyStore::in_memory()
+            endpoints: runvil_host::keys::KeyStore::in_memory()
                 .resolver()
                 .environment_only()
                 .with_environment(|k| (k == "RUNPOD_API_KEY").then(|| "private-test-key".into()))
@@ -2401,7 +2401,7 @@ mod tests {
     #[test]
     fn current_endpoints_keep_private_paths_and_rotated_keys_out_of_diagnostics() {
         let options = |base: &str, key: &str| ModelOptions {
-            endpoints: runvil_keys::KeyStore::in_memory()
+            endpoints: runvil_host::keys::KeyStore::in_memory()
                 .resolver()
                 .environment_only()
                 .with_environment(|name| match name {
@@ -2763,7 +2763,7 @@ mod tests {
             "---\nname: cancel\ndescription: Cancel before inference\nrunvil: 0\n---\n\n## Step\n\n```lua\nreturn 'done'\n```\n",
         ).unwrap();
         let mut request = test_request(prompt);
-        request.model.endpoints = runvil_keys::KeyStore::in_memory()
+        request.model.endpoints = runvil_host::keys::KeyStore::in_memory()
             .resolver()
             .environment_only()
             .with_environment(|_| None)

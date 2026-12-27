@@ -94,7 +94,7 @@ impl Redactor {
             secrets.push(key.to_owned());
         }
         // Offline diagnostics also need the keys for unselected routes.
-        for entry in runvil_keys::catalog() {
+        for entry in runvil_host::keys::catalog() {
             if let Some(provider_key) = read_env(&entry.key_env) {
                 secrets.push(provider_key);
             }

@@ -2,8 +2,8 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use runvil::PluginSet;
-use runvil::harness::PluginSource;
+use runvil_harness::PluginSet;
+use runvil_harness::harness::PluginSource;
 use serde_json::{Value, json};
 
 /// Only the application authorizes startup downloads. Per-Host policy
@@ -79,7 +79,7 @@ impl Settings {
 
     pub(super) fn for_plugin(
         &self,
-        plugin: &runvil::harness::Plugin,
+        plugin: &runvil_harness::harness::Plugin,
         offline: bool,
     ) -> Option<Value> {
         if !matches!(plugin.source(), PluginSource::Linked) || plugin.name() != "rag" {

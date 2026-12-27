@@ -5,10 +5,10 @@ mod continuation;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use harness_client::{TokioTimer, WebSearchResource};
-use runvil::RunSetup;
-use runvil::harness::{HostResources, LiveServices, RunModels, RunRecorder};
-use runvil::vfs::{AcquireContext, ExecId, RealBackend, Vfs, VfsAccess, VfsError, VfsRef};
+use runvil_harness::RunSetup;
+use runvil_harness::harness::{HostResources, LiveServices, RunModels, RunRecorder};
+use runvil_harness::vfs::{AcquireContext, ExecId, RealBackend, Vfs, VfsAccess, VfsError, VfsRef};
+use runvil_host::client::WebSearchResource;
 use runvil_journal::Session;
 use runvil_types::{BoxFuture, Error, ErrorFact, InferenceBroker, ToolId, with_fact};
 use tokio::sync::OnceCell;
@@ -110,11 +110,11 @@ impl Routing {
         match self {
             Self::Fresh { resolved } => {
                 let current = resolved.web_search.clone();
-                harness_client::provide_web_search(&mut resources, move || current.clone())
+                runvil_host::provide_web_search(&mut resources, move || current.clone())
             }
             Self::Deferred { services } => {
                 let live = Arc::clone(services);
-                harness_client::provide_web_search(&mut resources, move || {
+                runvil_host::provide_web_search(&mut resources, move || {
                     live.search.get()?.as_ref().ok().cloned()
                 })
             }
@@ -129,7 +129,7 @@ impl Routing {
         recorder: impl FnOnce() -> Arc<dyn RunRecorder>,
         args_json: String,
     ) -> Result<RunSetup, Error> {
-        let timer = Arc::new(TokioTimer);
+        let timer = Arc::new(tokio::time::sleep);
         match self {
             Self::Deferred { services } => {
                 let session = session.ok_or_else(|| conflict("missing replay session"))?;
@@ -340,7 +340,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
 
-    use runvil_keys::KeyStore;
+    use runvil_host::keys::KeyStore;
     use runvil_types::{ErrorCode, ModelId, ModelRole};
     use serde_json::json;
     use tempfile::TempDir;
@@ -595,7 +595,7 @@ mod tests {
                     "local-test",
                     "Test",
                     "http://localhost:9988/v1",
-                    runvil_client::Dialect::OpenAi,
+                    runvil_host::client::Dialect::OpenAi,
                     Some(key),
                 )
                 .unwrap();
@@ -756,7 +756,7 @@ mod tests {
                 "local-test",
                 "Test",
                 "http://localhost:9988/v1",
-                runvil_client::Dialect::OpenAi,
+                runvil_host::client::Dialect::OpenAi,
                 Some(secret),
             )
             .unwrap();
@@ -829,7 +829,7 @@ mod tests {
                 "local-test",
                 "Test",
                 "http://localhost:9988/v1",
-                runvil_client::Dialect::OpenAi,
+                runvil_host::client::Dialect::OpenAi,
                 Some(model_key),
             )
             .unwrap();

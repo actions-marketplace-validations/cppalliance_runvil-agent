@@ -7,8 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use harness_client::TokioTimer;
-use runvil::{Harness, Host};
+use runvil_harness::{Harness, Host};
 use runvil_journal::{Journal, Launch};
 use runvil_types::OfflineBroker;
 use serde_json::{Value, json};
@@ -1205,12 +1204,12 @@ fn park_unfinished_run(journal: &Path, ok_prompt: &Path) {
             args: String::from("{}"),
             model: None,
         });
-        let finder: Arc<dyn runvil::PromptFinder> = Arc::new(|_: &str| {
+        let finder: Arc<dyn runvil_harness::PromptFinder> = Arc::new(|_: &str| {
             Ok(String::from(
                 "---\nname: park\ndescription: Park\nrunvil: 0\n---\n\n## Wait\n\n```lua\nreturn tasks.receive()\n```\n",
             ))
         });
-        let setup = session.setup(Arc::new(OfflineBroker), Arc::new(TokioTimer));
+        let setup = session.setup(Arc::new(OfflineBroker), Arc::new(tokio::time::sleep));
         let host = Host::builder(finder).build();
         let parsed_prompt = host.parse("park.md").unwrap();
         let harness = Harness::new(host, parsed_prompt, setup);

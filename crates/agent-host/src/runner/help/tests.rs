@@ -3,7 +3,7 @@
 use std::fs;
 use std::sync::Arc;
 
-use runvil::plugin::{Pack, PackInfo};
+use runvil_harness::plugin::{Pack, PackInfo};
 use runvil_journal::{ForkPoint, StopCondition};
 use tempfile::TempDir;
 
@@ -122,7 +122,7 @@ fn exact_pack_and_tool_names_win_and_core_keeps_deduplicating() {
     assert!(agent.contains("runvil_replay"));
     assert_eq!(
         docs(&set, &["std/read"]),
-        set.help(&[HelpScope::Topic("std/read")]).unwrap()
+        runvil_harness::help(&set, &[HelpScope::Topic("std/read")]).unwrap()
     );
     assert_eq!(
         docs(

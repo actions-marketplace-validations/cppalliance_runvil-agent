@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use runvil::harness::{Record, RecordKind, make_recorder_error};
+use runvil_harness::harness::{Record, RecordKind, make_recorder_error};
 use runvil_types::{Error, ErrorCode, ErrorFact, PackId, ToolId, with_fact};
 use serde::Deserialize;
 use serde_json::Value;

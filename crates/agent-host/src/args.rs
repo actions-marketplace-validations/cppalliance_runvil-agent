@@ -5,7 +5,7 @@ use std::io::{self, Read};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
-use runvil::Prompt;
+use runvil_harness::Prompt;
 use runvil_types::{Error, ErrorCode, ErrorFact, SourceSpan, make_failure_error, with_fact};
 use serde_json::{Map, Value};
 
@@ -446,8 +446,8 @@ fn json_kind(value: &Value) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use runvil::Host;
-    use runvil::harness::FindTextPrompt;
+    use runvil_harness::Host;
+    use runvil_harness::harness::FindTextPrompt;
 
     use super::*;
 

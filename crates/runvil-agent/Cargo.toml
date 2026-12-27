@@ -19,8 +19,8 @@ agent-host.workspace = true
 agent-mcp.workspace = true
 agent-service.workspace = true
 clap.workspace = true
-runvil.workspace = true
-runvil-client.workspace = true
+runvil-harness.workspace = true
+runvil-host.workspace = true
 runvil-journal.workspace = true
 runvil-types.workspace = true
 serde.workspace = true
@@ -29,7 +29,6 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-harness-client.workspace = true
 tempfile.workspace = true
 
 [lints]

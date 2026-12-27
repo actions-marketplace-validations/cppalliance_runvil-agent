@@ -1938,7 +1938,7 @@ mod tests {
                 .endpoints
                 .iter()
                 .find(|endpoint| endpoint.id() == "openrouter")
-                .and_then(runvil_client::Endpoint::key)
+                .and_then(runvil_host::client::Endpoint::key)
                 .map(runvil_types::SecretString::expose_secret),
             Some("sk-or-v1-minted-pkce-secret-9999")
         );

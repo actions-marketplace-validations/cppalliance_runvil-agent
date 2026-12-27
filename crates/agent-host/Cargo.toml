@@ -10,15 +10,13 @@ publish = false
 
 [dependencies]
 # bashkit-plugin.workspace = true
-harness-client.workspace = true
 lexical-plugin.workspace = true
 rag-plugin.workspace = true
 mcp-plugin.workspace = true
 toml.workspace = true
-runvil.workspace = true
-runvil-client.workspace = true
+runvil-harness.workspace = true
+runvil-host.workspace = true
 runvil-journal.workspace = true
-runvil-keys.workspace = true
 runvil-plugin-sdk.workspace = true
 runvil-types.workspace = true
 serde.workspace = true

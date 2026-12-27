@@ -80,7 +80,7 @@ The test records a hybrid search, repeats the query live after a journal fork an
 
 ## Test the credentials console
 
-When Core's `crates-client/runvil-keys/providers.toml` changes, update the `runvil auth` UI and verification logic and test the local catalog. Build with the sibling Core checkout. The ordinary pinned build only sees providers in the pinned revision.
+When Core's `crates-host/host-keys/providers.toml` changes, update the `runvil auth` UI and verification logic and test the local catalog. Build with the sibling Core checkout. The ordinary pinned build only sees providers in the pinned revision.
 
 With Chrome, Python 3.11+ and Playwright installed, run the following from the Agent root. On Windows set `$env:RUNVIL_CONSOLE_BIN` to the full path of `target/debug/runvil.exe` before running the test script.
 

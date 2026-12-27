@@ -1,6 +1,6 @@
 //! Read-only adapter exposing the official MCP Registry as reviewable editor drafts.
 
-use runvil_mcp_registry::{
+use runvil_host::mcp_registry::{
     InputField, RegistryClient, RegistryEntry, RegistryError, TransportChoice,
 };
 use serde::Serialize;

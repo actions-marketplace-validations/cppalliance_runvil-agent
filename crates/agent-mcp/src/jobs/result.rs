@@ -58,7 +58,7 @@ impl JobResult {
                 warnings,
             } => {
                 let mut body = json!({
-                    "run_id": run_id.map(runvil::harness::RunId::get),
+                    "run_id": run_id.map(runvil_harness::harness::RunId::get),
                     "usage": usage,
                     "dumped_dir": dumped_dir.as_deref().map(path),
                     "dumped_files": dumped_files,
@@ -91,7 +91,7 @@ impl JobResult {
                 JobState::Paused,
                 json!({
                     "run_id": run_id.get(),
-                    "parent_run_id": parent_run_id.map(runvil::harness::RunId::get),
+                    "parent_run_id": parent_run_id.map(runvil_harness::harness::RunId::get),
                     "replayed_records": replayed_records,
                     "pause_seq": hit.pause_seq,
                     // This is the Engine's task path within the recording.

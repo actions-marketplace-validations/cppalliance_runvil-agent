@@ -1,5 +1,5 @@
 //! Live model discovery, OpenRouter OAuth PKCE and the local Runvil
-//! Credentials & Roles Console, using [`runvil_keys`] for persistence.
+//! Credentials & Roles Console, using [`runvil_host::keys`] for persistence.
 //!
 //! ## Invariants
 //!
@@ -17,8 +17,8 @@ mod random;
 mod server;
 mod verify;
 
-pub use runvil_client::Dialect;
-pub use runvil_keys::{
+pub use runvil_host::client::Dialect;
+pub use runvil_host::keys::{
     ConfigUsage, CredentialSource, CredentialStatus, KeyStore as CredentialStore, McpEnv,
     McpKeyValue, McpServer, McpServerInput, McpServerSpec, McpServerStatus, McpTarget,
     McpTargetCheck, McpTargetInput, Provider, ProviderEntry, ProviderKind, ResolvedMcpHttp,

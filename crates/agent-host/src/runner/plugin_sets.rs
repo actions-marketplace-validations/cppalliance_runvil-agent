@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use runvil::harness::{
+use runvil_harness::harness::{
     Plugin, PluginInfo, PluginReport, PluginSource, PromptSet, load_plugin, load_plugin_file,
 };
-use runvil::{Host, PluginSet};
+use runvil_harness::{Host, PluginSet};
 use runvil_types::{Error, ErrorCode, ErrorFact, make_failure_error, with_fact};
 use serde_json::Value;
 

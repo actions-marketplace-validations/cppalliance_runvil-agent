@@ -170,7 +170,8 @@ pub(crate) fn validate_launch(
         return Err(McpError::Config("Idle timeout must be positive.".into()));
     }
     if let Some(rps) = search_rps {
-        runvil_client::RateLimit::per_second(rps).map_err(|err| McpError::Config(err.message))?;
+        runvil_host::client::RateLimit::per_second(rps)
+            .map_err(|err| McpError::Config(err.message))?;
     }
     Ok(())
 }

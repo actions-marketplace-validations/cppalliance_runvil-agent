@@ -13,7 +13,7 @@ use agent_host::{
     ReplaySpec, RunOutcome, RunRequest, SharedRuntime, TraceTarget, export_recording,
     inspect_recording, list_runs_json, normalize_roles,
 };
-use runvil::harness::RunId;
+use runvil_harness::harness::RunId;
 use runvil_journal::{ForkPoint, StopCondition};
 use runvil_types::{Error, ErrorFact};
 use serde_json::{Map, Value, json};

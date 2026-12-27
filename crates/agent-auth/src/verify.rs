@@ -1,14 +1,14 @@
-//! Credential verification uses [`runvil_client::Client::fetch_models`] or a
+//! Credential verification uses [`runvil_host::client::Client::fetch_models`] or a
 //! provider-specific probe. Parallel discovery uses
-//! [`runvil_client::Client::fetch_route_models`] for each model endpoint.
+//! [`runvil_host::client::Client::fetch_route_models`] for each model endpoint.
 
 use std::num::NonZeroU64;
 use std::time::Duration;
 
 use reqwest::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use runvil_client::{BaseUrl, Client as ProviderClient, Endpoint};
-use runvil_keys::{
+use runvil_host::client::{BaseUrl, Client as ProviderClient, Endpoint};
+use runvil_host::keys::{
     ModelSourceState, ProbeKind, ProviderEntry, ProviderKind, ResolvedMcpHttp, validate_http_base,
     validate_secret,
 };
@@ -209,7 +209,7 @@ pub async fn discover_models(
 }
 
 async fn fetch_provider_models(entry: ProviderEntry, endpoint: Endpoint) -> ProviderModels {
-    let is_gemini = endpoint.dialect() == runvil_client::Dialect::Gemini;
+    let is_gemini = endpoint.dialect() == runvil_host::client::Dialect::Gemini;
     let client = match ProviderClient::new(endpoint)
         .map(|client| client.with_request_limits(VERIFY_TIMEOUT, MAX_MODELS_BYTES))
     {

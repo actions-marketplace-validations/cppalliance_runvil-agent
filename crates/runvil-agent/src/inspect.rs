@@ -114,7 +114,7 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use agent_host::{InspectReport, PluginOptions, RunRequest};
-    use runvil::harness::RunId;
+    use runvil_harness::harness::RunId;
     use runvil_journal::{
         CallUsage, Journal, Launch, RunInfo, RunStatus, RunUsageReport, SectionSpan, SectionUsage,
     };

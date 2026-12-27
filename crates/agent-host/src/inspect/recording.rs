@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use runvil::harness::RunId;
+use runvil_harness::harness::RunId;
 use runvil_journal::MaterializedFiles;
 use serde_json::{Map, Value, json};
 

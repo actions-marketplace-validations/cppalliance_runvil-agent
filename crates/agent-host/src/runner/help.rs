@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use runvil::{HelpScope, PluginSet};
+use runvil_harness::{HelpScope, PluginSet};
 use runvil_types::{Error, ErrorCode, ErrorFact, with_fact};
 use serde_json::Value;
 
@@ -198,7 +198,7 @@ fn resolve(set: &PluginSet, raw: &str) -> Option<&'static str> {
         }
         // A slash alias (runvil/cli) can also be a real tool ID.
         if raw.split_once('/').is_some_and(|(prefix, _)| prefix == id)
-            && !matches!(set.help(&[HelpScope::from(raw)]), Err(e) if e.code == ErrorCode::InvalidValue)
+            && !matches!(runvil_harness::help(set, &[HelpScope::from(raw)]), Err(e) if e.code == ErrorCode::InvalidValue)
         {
             return None;
         }
@@ -226,7 +226,7 @@ pub(super) fn render(set: &PluginSet, topics: &[String]) -> Result<String, Error
     let mut out = if scopes.is_empty() {
         String::new()
     } else {
-        set.help(&scopes).map_err(help_error)?
+        runvil_harness::help(set, &scopes).map_err(help_error)?
     };
     if scopes.contains(&HelpScope::Index) {
         let heading = "# Runvil Help Index\n";
@@ -429,7 +429,7 @@ fn suggestion(raw: &str) -> Option<String> {
     }
     let mut choices = vec![String::from("engine/language")];
     choices.extend(
-        runvil::engine_global_docs()
+        runvil_harness::engine_global_docs()
             .iter()
             .map(|(id, _)| format!("engine/{id}")),
     );

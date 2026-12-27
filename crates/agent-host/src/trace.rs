@@ -6,11 +6,11 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use harness_client::TokioTimer;
-use runvil::event::Event;
-use runvil::harness::{
-    self, PluginSource, Record, RecordKind, RunId, RunMeta, RunRecorder, StopAt, Timer,
+use runvil_harness::event::Event;
+use runvil_harness::harness::{
+    self, PluginSource, Record, RecordKind, RunId, RunMeta, RunRecorder, StopAt,
 };
 use runvil_journal::RecordObserver;
 use runvil_types::{BoxFuture, Error, ErrorFact, Timestamp, with_fact};
@@ -18,6 +18,14 @@ use serde_json::{Map, Value, json};
 
 use crate::discovery::ensure_parent_dir;
 use crate::redact::Redactor;
+
+fn now_timestamp() -> Timestamp {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+        .map_or(Timestamp::UNIX_EPOCH, Timestamp::from_unix_millis)
+}
 
 /// Destination for streaming redacted JSONL trace records (`--trace`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,7 +203,7 @@ impl TraceRecorder {
         let _ = write_entry(
             &mut state,
             &self.redactor,
-            EntryMeta::host(TokioTimer.now(), run_id, "run_end"),
+            EntryMeta::host(now_timestamp(), run_id, "run_end"),
             payload,
         );
     }
@@ -206,7 +214,7 @@ impl TraceRecorder {
         write_entry(
             &mut state,
             &self.redactor,
-            EntryMeta::host(TokioTimer.now(), run_id, kind),
+            EntryMeta::host(now_timestamp(), run_id, kind),
             payload,
         )
         .map_err(|error| {
@@ -249,7 +257,7 @@ impl TraceRecorder {
         write_entry(
             &mut state,
             &self.redactor,
-            EntryMeta::record(TokioTimer.now(), run, kind, &record),
+            EntryMeta::record(now_timestamp(), run, kind, &record),
             payload,
         )
         .map_err(harness::make_recorder_error)
@@ -266,7 +274,7 @@ impl TraceRecorder {
         write_entry(
             &mut state,
             &self.redactor,
-            EntryMeta::host(TokioTimer.now(), Some(run.get()), "stop_note"),
+            EntryMeta::host(now_timestamp(), Some(run.get()), "stop_note"),
             payload,
         )
         .map_err(harness::make_recorder_error)
@@ -278,7 +286,7 @@ impl TraceRecorder {
         write_entry(
             &mut state,
             &self.redactor,
-            EntryMeta::host(TokioTimer.now(), Some(run.get()), "run_end"),
+            EntryMeta::host(now_timestamp(), Some(run.get()), "run_end"),
             run_end_payload(result),
         )
         .map_err(harness::make_recorder_error)
@@ -356,7 +364,7 @@ impl RecordObserver for TraceRecorder {
         let _ = write_entry(
             &mut state,
             &self.redactor,
-            EntryMeta::record(TokioTimer.now(), run, kind, record),
+            EntryMeta::record(now_timestamp(), run, kind, record),
             payload,
         );
     }
@@ -505,8 +513,8 @@ mod tests {
     use std::fs;
     use std::sync::Arc;
 
-    use runvil::harness::FindTextPrompt;
-    use runvil::{Harness, Host, RunSetup};
+    use runvil_harness::harness::FindTextPrompt;
+    use runvil_harness::{Harness, Host, RunSetup};
     use runvil_types::{ErrorCode, OfflineBroker};
     use tempfile::TempDir;
 
@@ -542,7 +550,7 @@ mod tests {
         let setup = RunSetup::new(
             Arc::clone(&recorder) as Arc<dyn RunRecorder>,
             Arc::new(OfflineBroker),
-            Arc::new(TokioTimer),
+            Arc::new(tokio::time::sleep),
         );
         let report = Harness::new(host, prompt, setup).run().await.unwrap();
         assert_eq!(report.run_id.get(), 1);
@@ -588,7 +596,7 @@ mod tests {
         let setup1 = RunSetup::new(
             Arc::clone(&noop) as Arc<dyn RunRecorder>,
             Arc::new(OfflineBroker),
-            Arc::new(TokioTimer),
+            Arc::new(tokio::time::sleep),
         );
         let r1 = Harness::new(Arc::clone(&host), Arc::clone(&prompt), setup1)
             .run()
@@ -597,7 +605,7 @@ mod tests {
         let setup2 = RunSetup::new(
             noop as Arc<dyn RunRecorder>,
             Arc::new(OfflineBroker),
-            Arc::new(TokioTimer),
+            Arc::new(tokio::time::sleep),
         );
         let r2 = Harness::new(host, prompt, setup2).run().await.unwrap();
         assert_eq!(r1.run_id.get(), 1);
