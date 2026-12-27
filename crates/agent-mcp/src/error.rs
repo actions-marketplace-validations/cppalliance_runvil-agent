@@ -1,7 +1,19 @@
 //! Error types for the MCP HTTP daemon and `stdio` bridge.
 
+use agent_host::{Diagnostic, Redactor};
 use agent_service::ServiceError;
+use serde_json::{Value, json};
 use thiserror::Error;
+
+/// Shared wire fields for immediate tool errors and detached job failures.
+pub(crate) fn diagnostic_payload(diag: &Diagnostic, redactor: &Redactor) -> Value {
+    json!({
+        "diagnostic": diag.to_json_value(redactor),
+        "error_text": diag.render_text(redactor),
+        "next_step": redactor.redact_str(diag.fix()),
+        "exit_code": diag.exit_kind().code(),
+    })
+}
 
 /// Failure returned by [`crate::serve`], [`crate::start_server`],
 /// [`crate::call_daemon`] or [`crate::run_stdio_bridge`].

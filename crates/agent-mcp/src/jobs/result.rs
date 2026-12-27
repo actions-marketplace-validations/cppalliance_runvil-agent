@@ -7,6 +7,7 @@ use agent_host::{Diagnostic, ExitKind, HostError, HostFailure, Redactor, RunOutc
 use serde_json::{Value, json};
 
 use super::{Job, JobRecord, JobSpec};
+use crate::error::diagnostic_payload;
 
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
@@ -172,13 +173,10 @@ impl JobResult {
     }
 
     fn diagnostic(state: JobState, diagnostic: &Diagnostic, redactor: &Redactor) -> Self {
-        let payload = json!({
-            "diagnostic": diagnostic.to_json_value(redactor),
-            "error_text": diagnostic.render_text(redactor),
-            "exit_code": diagnostic.exit_kind().code(),
-            "next_step": redactor.redact_str(diagnostic.fix()),
-        });
-        Self { state, payload }
+        Self {
+            state,
+            payload: diagnostic_payload(diagnostic, redactor),
+        }
     }
 }
 

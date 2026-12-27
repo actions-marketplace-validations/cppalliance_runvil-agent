@@ -36,16 +36,18 @@ fn output_schema(name: &str) -> JsonObject {
         }
         "inspect" => json!({"journal":{"type":"string"},"run":{"type":"object"}}),
         "export" => json!({"directory":{"type":"string"},"file_count":{"type":"integer"}}),
-        _ => json!({
+        "run" | "replay" | "get-job" | "cancel" => json!({
             "job_id":{"type":"string"},"status":{"type":"string"},"output":{"type":"string"},
             "output_path":{"type":"string"},"output_truncated":{"type":"boolean"},
             "journal":{"type":"string"},"run_id":{"type":["integer","null"]},
             "pause_seq":{"type":"integer"},"cancel_requested":{"type":"boolean"},
             "warnings":{"type":"array","items":{"type":"string"}}
         }),
+        _ => unreachable!("missing MCP output schema for {name}"),
     };
     let mut fields = fields;
     fields["diagnostic"] = json!({"type":"object"});
+    fields["error_text"] = json!({"type":"string"});
     fields["next_step"] = json!({"type":"string"});
     fields["exit_code"] = json!({"type":"integer"});
     JsonObject::from_iter([
@@ -117,6 +119,27 @@ fn assemble(payload: Value, is_error: bool, blocks: Vec<ContentBlock>) -> CallTo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_catalog_operation_declares_its_result_and_diagnostic_fields() {
+        let diag = agent_host::Diagnostic::new(
+            agent_host::ExitKind::Runtime,
+            "test",
+            "failed",
+            "",
+            "retry",
+        );
+        let payload = crate::error::diagnostic_payload(&diag, &Redactor::default());
+        for op in agent_host::operations() {
+            let schema = definition(op).output_schema.unwrap();
+            let fields = schema["properties"].as_object().unwrap();
+            for name in payload.as_object().unwrap().keys() {
+                assert!(fields.contains_key(name), "{}: {name}", op.name);
+            }
+            let job = op.option("job_id").is_some() || matches!(op.name, "run" | "replay");
+            assert_eq!(fields.contains_key("job_id"), job, "{}", op.name);
+        }
+    }
 
     #[test]
     fn rich_content_stays_ordered_and_separate_from_recovery_fields() {

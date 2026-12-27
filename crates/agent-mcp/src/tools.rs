@@ -19,6 +19,7 @@ use runvil_types::{Error, ErrorFact};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
+use crate::error::diagnostic_payload;
 use crate::jobs::{AdmissionError, JobRegistry, JobSpec, ProgressFrame, Retry};
 use crate::resources;
 
@@ -51,12 +52,7 @@ impl ToolOutcome {
     pub(crate) fn diagnostic(diag: &Diagnostic, redactor: &Redactor) -> Self {
         Self {
             is_error: true,
-            payload: json!({
-                "diagnostic": diag.to_json_value(redactor),
-                "error_text": diag.render_text(redactor),
-                "next_step": redactor.redact_str(diag.fix()),
-                "exit_code": diag.exit_kind().code(),
-            }),
+            payload: diagnostic_payload(diag, redactor),
         }
     }
 
