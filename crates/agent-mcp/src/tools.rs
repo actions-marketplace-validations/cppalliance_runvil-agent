@@ -319,27 +319,30 @@ impl ToolContext {
     async fn models(&self, args: &Args) -> ToolOutcome {
         let mut result =
             json!({"roles":self.runtime.role_defaults(), "providers":[], "storage":"disabled"});
-        if !self.no_keyring {
+        let store = if self.no_keyring {
+            CredentialStore::in_memory()
+        } else {
             let store = self.credentials_dir.clone().map_or_else(
                 CredentialStore::open_default,
                 CredentialStore::open_vault_only,
             );
             result["storage"] = json!(store.storage_kind().label());
-            if args.get("discover") != Some(&Value::Bool(false)) {
-                match discover_models(&store, string(args, "provider")).await {
-                    Ok(providers) => result["providers"] = json!(providers),
-                    Err(err) => {
-                        return ToolOutcome::diagnostic(
-                            &Diagnostic::new(
-                                ExitKind::Provider,
-                                "auth.discovery_error",
-                                err.to_string(),
-                                "Model discovery failed.",
-                                "Check the provider or set discover to false.",
-                            ),
-                            &Redactor::from_env(None),
-                        );
-                    }
+            store
+        };
+        if args.get("discover") != Some(&Value::Bool(false)) {
+            match discover_models(&store, string(args, "provider")).await {
+                Ok(providers) => result["providers"] = json!(providers),
+                Err(err) => {
+                    return ToolOutcome::diagnostic(
+                        &Diagnostic::new(
+                            ExitKind::Provider,
+                            "auth.discovery_error",
+                            err.to_string(),
+                            "Model discovery failed.",
+                            "Check the provider or set discover to false.",
+                        ),
+                        &Redactor::from_env(None),
+                    );
                 }
             }
         }

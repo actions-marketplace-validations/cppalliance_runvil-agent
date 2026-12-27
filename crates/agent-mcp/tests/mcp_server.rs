@@ -1137,7 +1137,17 @@ fn run_isolated_jobs(test: &str, check_models: impl FnOnce(&[String])) {
         let _ = stream.write_all(&http_ok("text/event-stream", sse));
     });
     let origin = format!("http://{}", llm_mock.addr);
-    let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+    let child = isolated_client(test, &home, &origin)
+        .output()
+        .expect("isolated MCP fixture");
+    llm_mock.stop();
+    assert!(child.status.success(), "{child:?}");
+    check_models(&requests.lock().expect("log"));
+}
+
+fn isolated_client(test: &str, home: &TempDir, origin: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+    command
         .args(["--exact", test])
         .env_clear()
         .envs(
@@ -1155,14 +1165,81 @@ fn run_isolated_jobs(test: &str, check_models: impl FnOnce(&[String])) {
         )
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())
-        .env("RUNVIL_TEST_LLM_ORIGIN", &origin)
+        .env("RUNVIL_TEST_LLM_ORIGIN", origin)
         .env("OPENAI_BASE_URL", format!("{origin}/openai/v1"))
-        .env("NO_PROXY", "*")
+        .env("NO_PROXY", "*");
+    command
+}
+
+#[tokio::test]
+async fn models_discover_environment_credentials_without_keyring() {
+    if std::env::var_os("RUNVIL_TEST_LLM_ORIGIN").is_none() {
+        let home = TempDir::new().expect("isolated home");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&requests);
+        let server = MockHttp::start(move |mut stream| {
+            if let Some(request) = read_req(&mut stream) {
+                log.lock().expect("log").push(request);
+                let _ = stream.write_all(&http_ok(
+                    "application/json",
+                    r#"{"data":[{"id":"gpt-4o"}]}"#,
+                ));
+            }
+        });
+        let child = isolated_client(
+            "models_discover_environment_credentials_without_keyring",
+            &home,
+            &format!("http://{}", server.addr),
+        )
+        .env("OPENAI_API_KEY", ORIGINAL_KEY)
+        .env(
+            "RUNVIL_EMBEDDINGS_DIR",
+            std::env::current_exe().expect("test binary"),
+        )
         .output()
-        .expect("isolated MCP fixture");
-    llm_mock.stop();
-    assert!(child.status.success(), "{child:?}");
-    check_models(&requests.lock().expect("log"));
+        .expect("isolated discovery");
+        server.stop();
+        assert!(child.status.success(), "{child:?}");
+        let log = requests.lock().expect("log");
+        assert_eq!(log.len(), 1);
+        assert!(log[0].starts_with("GET /openai/v1/models "));
+        assert!(log[0].contains(ORIGINAL_KEY));
+        return;
+    }
+    let handle = start_server(ServeOptions {
+        port: 0,
+        no_keyring: true,
+        publish_daemon_file: false,
+        ..ServeOptions::default()
+    })
+    .await
+    .expect("daemon");
+    let client = loopback_client();
+    for (id, arguments) in [
+        (1, json!({"discover":false})),
+        (2, json!({"provider":"openai"})),
+    ] {
+        let reply = modern_rpc(
+            &client,
+            &handle,
+            id,
+            "tools/call",
+            json!({"name":"runvil_models","arguments":arguments}),
+            false,
+        )
+        .await;
+        let body = &reply["structuredContent"];
+        assert_eq!(body["storage"], "disabled", "{reply}");
+        if id == 1 {
+            assert_eq!(body["providers"], json!([]));
+        } else {
+            assert_eq!(
+                body["providers"][0]["models"][0]["model_id"], "gpt-4o",
+                "{reply}"
+            );
+        }
+    }
+    handle.shutdown().await;
 }
 
 async fn assert_control_plane(client: &reqwest::Client, handle: &ServerHandle, sid: &str) {
