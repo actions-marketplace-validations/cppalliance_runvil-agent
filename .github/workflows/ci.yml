@@ -51,6 +51,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        if: runner.os != 'Windows' || runner.environment != 'self-hosted'
       - uses: Swatinem/rust-cache@v2
       - name: Build test targets
         run: cargo test --locked --workspace --all-targets --all-features --no-run
@@ -106,10 +107,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Validate action.yml Marketplace metadata
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
         shell: bash
         run: python3 .github/scripts/test-distribution.py check-action-metadata
       - uses: dtolnay/rust-toolchain@stable
+        if: runner.os != 'Windows' || runner.environment != 'self-hosted'
       - uses: Swatinem/rust-cache@v2
         with:
           key: installer-smoke-${{ matrix.target }}
