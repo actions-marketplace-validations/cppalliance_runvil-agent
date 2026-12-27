@@ -16,6 +16,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::CredentialStore;
+use crate::error::storage_task;
 
 const MCP_MODERN_VERSION: &str = "2026-07-28";
 const MCP_LEGACY_VERSION: &str = "2025-11-25";
@@ -147,13 +148,19 @@ pub async fn discover_models(
 ) -> Result<Vec<ProviderModels>, Error> {
     let mut out = Vec::new();
     let mut tasks = tokio::task::JoinSet::new();
+    let store = store.clone();
     if let Some(filter) = provider_filter {
-        let provider = store.provider(filter)?;
-        if provider.entry().kind != ProviderKind::Model {
+        let filter = filter.to_owned();
+        let source = storage_task(move || {
+            let provider = store.provider(&filter)?;
+            Ok((provider.entry().kind == ProviderKind::Model)
+                .then(|| (provider.entry().clone(), provider.model_endpoint())))
+        })
+        .await?;
+        let Some((entry, endpoint)) = source else {
             return Ok(Vec::new());
-        }
-        let entry = provider.entry().clone();
-        match provider.model_endpoint() {
+        };
+        match endpoint {
             Ok(Some(endpoint)) => {
                 tasks.spawn(fetch_provider_models(entry, endpoint));
             }
@@ -162,18 +169,18 @@ pub async fn discover_models(
                 out.push(ProviderModels::failed(entry, message));
             }
             Err(err) => {
-                out.push(ProviderModels::failed(entry, err.prose));
+                out.push(ProviderModels::failed(entry, err.message));
             }
         }
     } else {
-        for source in store.model_sources()? {
+        for source in storage_task(move || store.model_sources()).await? {
             match source.state {
                 ModelSourceState::Ready(endpoint) => {
                     tasks.spawn(fetch_provider_models(source.entry, endpoint));
                 }
                 ModelSourceState::Unconfigured => {}
                 ModelSourceState::Invalid(err) => {
-                    out.push(ProviderModels::failed(source.entry, err.prose));
+                    out.push(ProviderModels::failed(source.entry, err.message));
                 }
             }
         }

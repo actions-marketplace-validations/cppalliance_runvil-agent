@@ -6,7 +6,7 @@ use runvil_mcp_registry::{
 use serde::Serialize;
 use url::Url;
 
-use super::{HttpResponse, ServerState, json_error, json_ok};
+use super::{HttpResponse, json_error, json_ok};
 
 #[derive(Serialize)]
 struct RegistrySearchPayload {
@@ -65,7 +65,7 @@ struct DraftInputView {
     default_value: Option<String>,
 }
 
-pub(super) async fn handle_registry_search(target_url: &Url, state: &ServerState) -> HttpResponse {
+pub(super) async fn handle_registry_search(target_url: &Url) -> HttpResponse {
     let mut query = String::new();
     let mut cursor: Option<String> = None;
     for (k, v) in target_url.query_pairs() {
@@ -75,11 +75,7 @@ pub(super) async fn handle_registry_search(target_url: &Url, state: &ServerState
             _ => {}
         }
     }
-    let client = match &state.registry_origin {
-        Some(origin) => RegistryClient::with_origin(origin.clone()),
-        None => RegistryClient::new(),
-    };
-    let client = match client {
+    let client = match RegistryClient::new() {
         Ok(client) => client,
         Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
     };
