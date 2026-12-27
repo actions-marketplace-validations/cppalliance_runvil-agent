@@ -10,7 +10,7 @@ use crate::discovery::{
     DaemonInfo, RUN_DIR_ENV, ServiceConfig, build_serve_args, mcp_url_for_port,
 };
 use crate::error::ServiceError;
-use crate::lifecycle::read_live_daemon;
+use crate::lifecycle::{prepare_service_install, read_live_daemon, wait_for_daemon_ready};
 use crate::probe::HealthSnapshot;
 
 const WINDOWS_TASK_NAME: &str = "RunvilAgentServe";
@@ -74,32 +74,43 @@ impl ServicePlatform {
 
 /// Installs and starts the user-level Runvil daemon service for the current OS.
 ///
+/// Refuses to replace a busy or newer daemon. Stops an idle compatible daemon
+/// before registration and waits for a healthy daemon on the configured port.
+/// If startup fails after registration, the definition can remain installed.
+///
 /// - **Windows**: writes Task Scheduler XML (`RunvilAgentServe.xml`) under the
 ///   runtime directory, registers `RunvilAgentServe` via `schtasks /Create`,
-///   and starts the daemon via [`crate::ensure_running`] with
-///   `idle_timeout_secs: None`.
+///   and launches the daemon directly. Custom runtime directories, including
+///   `RUNVIL_RUN_DIR`, are unsupported for scheduled tasks.
 /// - **macOS**: writes `~/Library/LaunchAgents/org.cppalliance.runvil.agent.plist`
 ///   and loads it via `launchctl bootout` + `launchctl bootstrap`.
 /// - **Linux**: writes `~/.config/systemd/user/runvil-agent.service` and runs
-///   `systemctl --user daemon-reload` + `systemctl --user enable --now`.
+///   `systemctl --user daemon-reload`, `enable` and `restart`.
 ///
 /// # Errors
 ///
 /// Returns [`ServiceError::InvalidConfig`] for invalid launch settings,
 /// [`ServiceError::UnsupportedPlatform`] on unsupported operating
-/// systems, [`ServiceError::ServiceCommandFailed`] if the OS service tool exits
-/// non-zero, or [`ServiceError::Io`] / [`ServiceError::LaunchFailed`] on
-/// filesystem or startup failures.
+/// systems, or [`ServiceError::ServiceCommandFailed`] on an unsafe replacement
+/// or failed service command. Propagates discovery, shutdown and startup errors,
+/// including [`ServiceError::Timeout`] if readiness exceeds five seconds.
 pub async fn install_service(config: &ServiceConfig) -> Result<ServiceStatus, ServiceError> {
     config.validate()?;
     let platform = ServicePlatform::from_os(std::env::consts::OS)
         .ok_or_else(|| ServiceError::UnsupportedPlatform(std::env::consts::OS.to_owned()))?;
 
     let service_cfg = persistent_config(config);
+    if platform == ServicePlatform::Windows && service_cfg.run_dir.is_some() {
+        return Err(ServiceError::InvalidConfig(
+            "Windows scheduled tasks require the default runtime directory; omit run_dir and unset RUNVIL_RUN_DIR".into(),
+        ));
+    }
     let exe = service_cfg.resolve_exe_path()?;
     let args = build_serve_args(&service_cfg);
     let manifest = render_manifest(platform, &exe, &args, service_cfg.run_dir.as_deref());
 
+    let dir = service_cfg.effective_run_dir();
+    let _lock = prepare_service_install(&dir).await?;
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     install_platform_service(&service_cfg, &manifest).await?;
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -110,13 +121,22 @@ pub async fn install_service(config: &ServiceConfig) -> Result<ServiceStatus, Se
         ));
     }
 
-    service_status(&service_cfg).await
+    #[cfg(target_os = "windows")]
+    let mut child = Some(crate::lifecycle::spawn_detached_daemon(&service_cfg, &dir)?);
+    #[cfg(not(target_os = "windows"))]
+    let mut child = None;
+    let live = wait_for_daemon_ready(&dir, service_cfg.port, child.as_mut()).await?;
+    Ok(status_with_live(&service_cfg, &dir, Some(live)).await)
 }
 
 fn persistent_config(config: &ServiceConfig) -> ServiceConfig {
     ServiceConfig {
         port: config.effective_port(),
         idle_timeout_secs: None,
+        run_dir: config
+            .run_dir
+            .clone()
+            .or_else(crate::discovery::run_dir_override),
         ..config.clone()
     }
 }
@@ -182,6 +202,14 @@ fn remove_file_if_present(path: &Path) -> Result<bool, ServiceError> {
 pub async fn service_status(config: &ServiceConfig) -> Result<ServiceStatus, ServiceError> {
     let dir = config.effective_run_dir();
     let live = read_live_daemon(&dir).await?;
+    Ok(status_with_live(config, &dir, live).await)
+}
+
+async fn status_with_live(
+    config: &ServiceConfig,
+    dir: &Path,
+    live: Option<(DaemonInfo, HealthSnapshot)>,
+) -> ServiceStatus {
     let (daemon, health) = match live {
         Some((info, snap)) => (Some(info), Some(snap)),
         None => (None, None),
@@ -193,7 +221,7 @@ pub async fn service_status(config: &ServiceConfig) -> Result<ServiceStatus, Ser
     );
 
     let Some(platform) = ServicePlatform::from_os(std::env::consts::OS) else {
-        return Ok(ServiceStatus {
+        return ServiceStatus {
             installed: false,
             platform: std::env::consts::OS.to_owned(),
             service_name: String::from("runvil-agent"),
@@ -201,15 +229,15 @@ pub async fn service_status(config: &ServiceConfig) -> Result<ServiceStatus, Ser
             daemon,
             health,
             mcp_url,
-        });
+        };
     };
 
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    let (installed, definition_path) = query_platform_installation(&dir).await;
+    let (installed, definition_path) = query_platform_installation(dir).await;
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     let (installed, definition_path) = (false, None);
 
-    Ok(ServiceStatus {
+    ServiceStatus {
         installed,
         platform: platform.name().to_owned(),
         service_name: platform.service_name().to_owned(),
@@ -217,7 +245,7 @@ pub async fn service_status(config: &ServiceConfig) -> Result<ServiceStatus, Ser
         daemon,
         health,
         mcp_url,
-    })
+    }
 }
 
 /// Returns a compact JSON snippet for Cursor's `.cursor/mcp.json` configuring
@@ -510,7 +538,6 @@ async fn install_platform_service(
     )
     .await?;
 
-    let _ = crate::lifecycle::ensure_running(config).await?;
     Ok(())
 }
 
@@ -621,7 +648,8 @@ async fn install_platform_service(
     std::fs::write(&unit_path, manifest)?;
 
     run_checked_command("systemctl", &["--user", "daemon-reload"]).await?;
-    run_checked_command("systemctl", &["--user", "enable", "--now", LINUX_UNIT_NAME]).await?;
+    run_checked_command("systemctl", &["--user", "enable", LINUX_UNIT_NAME]).await?;
+    run_checked_command("systemctl", &["--user", "restart", LINUX_UNIT_NAME]).await?;
     Ok(())
 }
 
@@ -736,6 +764,54 @@ mod tests {
         assert_eq!(args, ["serve", "--port", &service.port.to_string()]);
         let xml = render_windows_task_xml(Path::new("runvil.exe"), &args, None);
         assert!(xml.contains(&format!("serve --port {}</Arguments>", service.port)));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn scheduled_task_rejects_custom_directory_before_discovery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("unsupported");
+        std::fs::write(&path, "guard against registration").expect("fixture");
+        let cfg = ServiceConfig {
+            run_dir: Some(path),
+            ..ServiceConfig::default()
+        };
+        assert!(matches!(
+            install_service(&cfg).await,
+            Err(ServiceError::InvalidConfig(msg)) if msg.contains("run_dir")
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_install_enables_then_restarts_the_unit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const CHILD: &str = "RUNVIL_INSTALL_FIXTURE";
+        if let Some(home) = std::env::var_os(CHILD) {
+            assert_eq!(std::env::var_os("PATH").as_ref(), Some(&home));
+            assert_eq!(std::env::var_os("HOME").as_ref(), Some(&home));
+            install_platform_service(&ServiceConfig::default(), "fixture")
+                .await
+                .expect("install");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tool = dir.path().join("systemctl");
+        std::fs::write(&tool, "#!/bin/sh\necho \"$*\" >> \"$HOME/commands\"\n").expect("tool");
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).expect("mode");
+        let status = std::process::Command::new(std::env::current_exe().expect("exe"))
+            .arg("linux_install_enables_then_restarts_the_unit")
+            .env(CHILD, dir.path())
+            .env("HOME", dir.path())
+            .env("PATH", dir.path())
+            .status()
+            .expect("fixture");
+        assert!(status.success());
+        let commands = std::fs::read_to_string(dir.path().join("commands")).expect("commands");
+        assert_eq!(
+            commands,
+            "--user daemon-reload\n--user enable runvil-agent.service\n--user restart runvil-agent.service\n"
+        );
     }
 
     #[test]

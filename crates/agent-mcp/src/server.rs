@@ -361,9 +361,12 @@ async fn handle_http(
             }
             Ok(state.mcp.handle(req).await)
         }
-        (&Method::POST, "/internal/shutdown") => {
-            Ok(handle_internal_shutdown(req.headers(), &state))
-        }
+        (&Method::POST, "/internal/shutdown") => Ok(handle_internal_shutdown(
+            req.headers(),
+            &state.daemon_token,
+            &state.shutdown_tx,
+            state.jobs.active_count() > 0,
+        )),
         _ => Ok(empty_response(StatusCode::NOT_FOUND)),
     }
 }
@@ -401,11 +404,19 @@ fn handle_health(state: &DaemonState) -> Response<RespBody> {
     json_response(&payload)
 }
 
-fn handle_internal_shutdown(headers: &HeaderMap, state: &DaemonState) -> Response<RespBody> {
-    if !valid_bearer(headers, &state.daemon_token) {
+fn handle_internal_shutdown(
+    headers: &HeaderMap,
+    token: &str,
+    shutdown: &watch::Sender<bool>,
+    busy: bool,
+) -> Response<RespBody> {
+    if !valid_bearer(headers, token) {
         return empty_response(StatusCode::UNAUTHORIZED);
     }
-    let _ = state.shutdown_tx.send(true);
+    if busy && headers.contains_key("x-runvil-if-idle") {
+        return empty_response(StatusCode::CONFLICT);
+    }
+    let _ = shutdown.send(true);
     json_response(&json!({ "status": "shutting_down" }))
 }
 
@@ -494,6 +505,21 @@ fn random_hex(num_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_daemon_rejects_replacement_but_accepts_explicit_stop() {
+        let (tx, rx) = watch::channel(false);
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer fixture"));
+        headers.insert("x-runvil-if-idle", HeaderValue::from_static("1"));
+        let reply = handle_internal_shutdown(&headers, "fixture", &tx, true);
+        assert_eq!(reply.status(), StatusCode::CONFLICT);
+        assert!(!*rx.borrow());
+        headers.remove("x-runvil-if-idle");
+        let reply = handle_internal_shutdown(&headers, "fixture", &tx, true);
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert!(*rx.borrow());
+    }
 
     #[test]
     fn proxy_exception_only_accepts_plain_legacy_sse() {

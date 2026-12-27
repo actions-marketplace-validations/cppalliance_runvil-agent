@@ -14,7 +14,7 @@ use crate::discovery::{
     ensure_private_dir, read_daemon_file, remove_daemon_file,
 };
 use crate::error::ServiceError;
-use crate::probe::{HealthSnapshot, probe_health, request_shutdown};
+use crate::probe::{HealthSnapshot, Shutdown, probe_health, shutdown};
 
 const LOCK_FILE_NAME: &str = "daemon.lock";
 const LOCK_STALE_AGE: Duration = Duration::from_secs(30);
@@ -115,11 +115,47 @@ pub async fn ensure_running(config: &ServiceConfig) -> Result<DaemonInfo, Servic
             notify_busy_upgrade(&health, &build_id);
             return Ok(info);
         }
-        stop_verified_daemon(&dir, &info).await?;
+        stop_verified_daemon(&dir, &info, Shutdown::IfIdle).await?;
     }
 
     let mut child = spawn_detached_daemon(config, &dir)?;
-    wait_for_daemon_ready(&dir, config.port, &mut child).await
+    let (info, _) = wait_for_daemon_ready(&dir, config.port, Some(&mut child)).await?;
+    Ok(info)
+}
+
+// Keep the startup lock through registration and readiness. A bridge waiting
+// to auto-start must not fill the gap left by the previous daemon.
+pub(crate) async fn prepare_service_install(dir: &Path) -> Result<DaemonLock, ServiceError> {
+    if let Some((_, health)) = read_live_daemon(dir).await? {
+        check_install_target(&health)?;
+    }
+    let lock = DaemonLock::acquire(dir).await?;
+    if let Some((info, health)) = read_live_daemon(dir).await? {
+        check_install_target(&health)?;
+        stop_verified_daemon(dir, &info, Shutdown::IfIdle).await?;
+        if read_daemon_file(dir)?.is_some() {
+            return Err(ServiceError::Protocol(
+                "another daemon started during installation; check service status and retry".into(),
+            ));
+        }
+    }
+    Ok(lock)
+}
+
+fn check_install_target(health: &HealthSnapshot) -> Result<(), ServiceError> {
+    if health.active_jobs > 0 {
+        return Err(ServiceError::ServiceCommandFailed(format!(
+            "daemon has {} active job(s); wait for them to finish and retry installation",
+            health.active_jobs
+        )));
+    }
+    if !can_replace_version(&health.version, env!("CARGO_PKG_VERSION")) {
+        return Err(ServiceError::ServiceCommandFailed(format!(
+            "cannot replace daemon version {}; retry with a compatible or newer executable",
+            health.version
+        )));
+    }
+    Ok(())
 }
 
 /// Gracefully stops the daemon recorded in `dir/daemon.json`, waiting up to 3
@@ -137,16 +173,20 @@ pub async fn stop_daemon(dir: &Path) -> Result<bool, ServiceError> {
     let Some((info, _)) = read_live_daemon(dir).await? else {
         return Ok(false);
     };
-    stop_verified_daemon(dir, &info).await
+    stop_verified_daemon(dir, &info, Shutdown::Explicit).await
 }
 
-async fn stop_verified_daemon(dir: &Path, info: &DaemonInfo) -> Result<bool, ServiceError> {
+async fn stop_verified_daemon(
+    dir: &Path,
+    info: &DaemonInfo,
+    mode: Shutdown,
+) -> Result<bool, ServiceError> {
     if read_daemon_file(dir)?.as_ref() != Some(info) {
         return Err(ServiceError::Protocol(
             "daemon changed during shutdown; check service status and retry".into(),
         ));
     }
-    let accepted = request_shutdown(info.port, &info.token, SHUTDOWN_REQUEST_TIMEOUT).await?;
+    let accepted = shutdown(info.port, &info.token, SHUTDOWN_REQUEST_TIMEOUT, mode).await?;
     if accepted {
         wait_for_daemon_exit(info.port, info.pid, SHUTDOWN_WAIT_TIMEOUT).await?;
     }
@@ -174,10 +214,14 @@ pub(crate) fn should_replace_daemon(
     if health.active_jobs > 0 {
         return false;
     }
-    match compare_semver(&health.version, current_version) {
+    can_replace_version(&health.version, current_version)
+}
+
+fn can_replace_version(running: &str, current_version: &str) -> bool {
+    match compare_semver(running, current_version) {
         Some(Ordering::Greater) => false,
         Some(Ordering::Less | Ordering::Equal) => true,
-        None => health.version == current_version,
+        None => running == current_version,
     }
 }
 
@@ -316,7 +360,10 @@ fn clear_startup_stderr(dir: &Path) {
     let _ = std::fs::remove_file(dir.join(DAEMON_STARTUP_LOG));
 }
 
-fn spawn_detached_daemon(config: &ServiceConfig, dir: &Path) -> Result<Child, ServiceError> {
+pub(crate) fn spawn_detached_daemon(
+    config: &ServiceConfig,
+    dir: &Path,
+) -> Result<Child, ServiceError> {
     let exe = config.resolve_exe_path()?;
     let args = build_daemon_spawn_args(config);
     let stderr = open_startup_log(dir).map_or_else(|_| Stdio::null(), Stdio::from);
@@ -344,35 +391,46 @@ fn spawn_detached_daemon(config: &ServiceConfig, dir: &Path) -> Result<Child, Se
     })
 }
 
-async fn wait_for_daemon_ready(
+pub(crate) async fn wait_for_daemon_ready(
     dir: &Path,
     port: u16,
-    child: &mut Child,
-) -> Result<DaemonInfo, ServiceError> {
-    let deadline = Instant::now() + STARTUP_WAIT_TIMEOUT;
-    loop {
-        if let Some((info, _health)) = read_live_daemon(dir).await? {
-            clear_startup_stderr(dir);
-            return Ok(info);
-        }
-        if let Some(status) = child.try_wait().map_err(|err| {
-            ServiceError::LaunchFailed(format!("failed to inspect spawned daemon status: {err}"))
-        })? {
-            if let Some((info, _health)) = read_live_daemon(dir).await? {
-                clear_startup_stderr(dir);
-                return Ok(info);
+    mut child: Option<&mut Child>,
+) -> Result<(DaemonInfo, HealthSnapshot), ServiceError> {
+    let ready = async {
+        loop {
+            let exited = match child.as_mut() {
+                Some(process) => process.try_wait().map_err(|err| {
+                    ServiceError::LaunchFailed(format!(
+                        "failed to inspect spawned daemon status: {err}"
+                    ))
+                })?,
+                None => None,
+            };
+            if let Some((info, health)) = read_live_daemon(dir).await? {
+                if port != 0 && info.port != port {
+                    return Err(ServiceError::LaunchFailed(format!(
+                        "expected daemon port {port}, found {}",
+                        info.port
+                    )));
+                }
+                if child.is_some() {
+                    clear_startup_stderr(dir);
+                }
+                return Ok((info, health));
             }
-            let detail =
-                read_startup_stderr(dir).map_or_else(String::new, |msg| format!(": {msg}"));
-            return Err(ServiceError::LaunchFailed(format!(
-                "daemon process exited before becoming healthy ({status}){detail}"
-            )));
+            if let Some(status) = exited {
+                let detail =
+                    read_startup_stderr(dir).map_or_else(String::new, |msg| format!(": {msg}"));
+                return Err(ServiceError::LaunchFailed(format!(
+                    "daemon process exited before becoming healthy ({status}){detail}"
+                )));
+            }
+            tokio::time::sleep(STARTUP_POLL_INTERVAL).await;
         }
-        if Instant::now() >= deadline {
-            return Err(startup_timeout(port));
-        }
-        tokio::time::sleep(STARTUP_POLL_INTERVAL).await;
-    }
+    };
+    tokio::time::timeout(STARTUP_WAIT_TIMEOUT, ready)
+        .await
+        .map_err(|_| startup_timeout(port))?
 }
 
 fn startup_timeout(port: u16) -> ServiceError {
@@ -808,6 +866,106 @@ mod tests {
             assert_eq!(read_daemon_file(dir.path()).expect("read"), Some(info));
             server.await.expect("join");
         }
+    }
+
+    #[tokio::test]
+    async fn install_rechecks_jobs_and_stops_only_an_idle_compatible_daemon() {
+        for (version, jobs, shutdown_status) in [
+            ("99.0.0", vec![0], None),
+            ("0.0.0", vec![1], None),
+            ("0.0.0", vec![0, 1], None),
+            ("0.0.0", vec![0, 0], Some(409)),
+            (env!("CARGO_PKG_VERSION"), vec![0, 0], Some(200)),
+        ] {
+            let dir = TempDir::new().expect("tempdir");
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let info = DaemonInfo {
+                port: listener.local_addr().expect("addr").port(),
+                pid: 88,
+                token: "fixture".into(),
+                version: version.into(),
+                build_id: current_build_id(),
+                started_at: "0".into(),
+            };
+            write_daemon_file(dir.path(), &info).expect("write");
+            let server = tokio::spawn(async move {
+                for active in jobs {
+                    let health = make_health(version, &current_build_id(), active, 88);
+                    answer_health(&listener, &health).await;
+                }
+                if let Some(status) = shutdown_status {
+                    let (mut sock, _) = listener.accept().await.expect("accept");
+                    let mut req = [0; 1024];
+                    let n = sock.read(&mut req).await.expect("read");
+                    let text = String::from_utf8_lossy(&req[..n]);
+                    assert!(text.starts_with("POST /internal/shutdown "));
+                    assert!(text.contains("X-Runvil-If-Idle: 1\r\n"));
+                    let reply = format!("HTTP/1.1 {status} fixture\r\nContent-Length: 0\r\n\r\n");
+                    sock.write_all(reply.as_bytes()).await.expect("write");
+                }
+            });
+            let result = prepare_service_install(dir.path()).await;
+            if shutdown_status == Some(200) {
+                let _lock = result.expect("idle daemon stopped");
+                assert!(dir.path().join(LOCK_FILE_NAME).exists());
+                assert!(read_daemon_file(dir.path()).expect("read").is_none());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ServiceError::ServiceCommandFailed(_) | ServiceError::Protocol(_))
+                ));
+                assert_eq!(read_daemon_file(dir.path()).expect("read"), Some(info));
+                assert!(!dir.path().join(LOCK_FILE_NAME).exists());
+            }
+            tokio::time::timeout(STARTUP_WAIT_TIMEOUT, server)
+                .await
+                .expect("requests")
+                .expect("join");
+        }
+    }
+
+    async fn answer_health(listener: &TcpListener, health: &HealthSnapshot) {
+        let (mut sock, _) = tokio::time::timeout(STARTUP_WAIT_TIMEOUT, listener.accept())
+            .await
+            .expect("health probe")
+            .expect("accept");
+        let mut req = [0; 1024];
+        let n = sock.read(&mut req).await.expect("read");
+        assert!(req[..n].starts_with(b"GET /health "));
+        let body = serde_json::to_string(health).expect("json");
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(reply.as_bytes()).await.expect("write");
+    }
+
+    #[tokio::test]
+    async fn service_readiness_waits_for_discovery_and_checks_the_port() {
+        let dir = TempDir::new().expect("tempdir");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let info = DaemonInfo {
+            port,
+            pid: 99,
+            token: "fixture".into(),
+            version: "0.3.0".into(),
+            build_id: "build".into(),
+            started_at: "0".into(),
+        };
+        let health = make_health("0.3.0", "build", 0, 99);
+        let publish = async {
+            tokio::time::sleep(STARTUP_POLL_INTERVAL).await;
+            write_daemon_file(dir.path(), &info).expect("publish");
+            answer_health(&listener, &health).await;
+        };
+        let (ready, ()) = tokio::join!(wait_for_daemon_ready(dir.path(), port, None), publish);
+        assert_eq!(ready.expect("ready").0, info);
+        let (wrong, ()) = tokio::join!(
+            wait_for_daemon_ready(dir.path(), 1, None),
+            answer_health(&listener, &health)
+        );
+        assert!(matches!(wrong, Err(ServiceError::LaunchFailed(_))));
     }
 
     #[tokio::test]

@@ -10,8 +10,8 @@
 //! - `daemon.json` is written atomically via sibling temp file and rename with
 //!   owner-only permissions on Unix, and removal verifies `expected_pid` when
 //!   supplied so an exiting daemon never deletes a successor's record.
-//! - Daemon replacement is strictly forward-only and non-disruptive: live
-//!   daemons with active jobs or a newer semver version are always reused.
+//! - Auto-start reuses daemons with active jobs or a newer version. Service
+//!   installation refuses to replace them.
 
 mod discovery;
 mod error;

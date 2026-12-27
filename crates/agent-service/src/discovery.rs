@@ -187,13 +187,19 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
 /// directory environment variable is present.
 #[must_use]
 pub fn run_dir() -> PathBuf {
-    if let Some(override_dir) = env::var_os(RUN_DIR_ENV).filter(|val| !val.is_empty()) {
-        return PathBuf::from(override_dir);
+    if let Some(override_dir) = run_dir_override() {
+        return override_dir;
     }
     if let Some(home) = home_dir() {
         return home.join(".runvil").join("run");
     }
     env::temp_dir().join("runvil-run")
+}
+
+pub(crate) fn run_dir_override() -> Option<PathBuf> {
+    env::var_os(RUN_DIR_ENV)
+        .filter(|val| !val.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Computes a build fingerprint for the running executable from its file length

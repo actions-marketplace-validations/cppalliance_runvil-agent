@@ -89,12 +89,27 @@ pub async fn request_shutdown(
     token: &str,
     timeout: Duration,
 ) -> Result<bool, ServiceError> {
+    shutdown(port, token, timeout, Shutdown::Explicit).await
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Shutdown {
+    Explicit,
+    IfIdle,
+}
+
+pub(crate) async fn shutdown(
+    port: u16,
+    token: &str,
+    timeout: Duration,
+    mode: Shutdown,
+) -> Result<bool, ServiceError> {
     if token.bytes().any(|b| b == b'\r' || b == b'\n') {
         return Err(ServiceError::Protocol(String::from(
             "shutdown bearer token must not contain CR or LF characters",
         )));
     }
-    tokio::time::timeout(timeout, request_shutdown_inner(port, token))
+    tokio::time::timeout(timeout, request_shutdown_inner(port, token, mode))
         .await
         .map_err(|_| {
             ServiceError::Timeout(format!(
@@ -104,7 +119,11 @@ pub async fn request_shutdown(
         })?
 }
 
-async fn request_shutdown_inner(port: u16, token: &str) -> Result<bool, ServiceError> {
+async fn request_shutdown_inner(
+    port: u16,
+    token: &str,
+    mode: Shutdown,
+) -> Result<bool, ServiceError> {
     let mut stream = match TcpStream::connect(("127.0.0.1", port)).await {
         Ok(stream) => stream,
         Err(err) if err.kind() == ErrorKind::ConnectionRefused => return Ok(false),
@@ -112,11 +131,16 @@ async fn request_shutdown_inner(port: u16, token: &str) -> Result<bool, ServiceE
     };
     stream.set_nodelay(true)?;
 
+    // Older daemons still get the client-side health check before replacement.
+    let condition = match mode {
+        Shutdown::Explicit => "",
+        Shutdown::IfIdle => "X-Runvil-If-Idle: 1\r\n",
+    };
     let request = format!(
         "POST /internal/shutdown HTTP/1.1\r\n\
          Host: 127.0.0.1:{port}\r\n\
          Authorization: Bearer {token}\r\n\
-         Content-Length: 0\r\n\
+         {condition}Content-Length: 0\r\n\
          Connection: close\r\n\
          \r\n"
     );
@@ -124,6 +148,11 @@ async fn request_shutdown_inner(port: u16, token: &str) -> Result<bool, ServiceE
     stream.flush().await?;
 
     let (status, _body) = read_http_response(&mut stream).await?;
+    if status == 409 && matches!(mode, Shutdown::IfIdle) {
+        return Err(ServiceError::Protocol(
+            "daemon became busy; wait for active jobs to finish and retry".into(),
+        ));
+    }
     if !(200..300).contains(&status) {
         return Err(ServiceError::Protocol(format!(
             "POST /internal/shutdown returned HTTP {status}"
