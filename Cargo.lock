@@ -86,6 +86,7 @@ dependencies = [
  "runvil",
  "runvil-client 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=c239685d65fa2c477ee145dda90193a7b2886047)",
  "runvil-journal",
+ "runvil-types 0.3.0 (git+https://github.com/cppalliance/runvil-core?rev=c239685d65fa2c477ee145dda90193a7b2886047)",
  "serde",
  "serde_json",
  "sha2",

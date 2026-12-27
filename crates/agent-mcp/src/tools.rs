@@ -15,6 +15,7 @@ use agent_host::{
 };
 use runvil::harness::RunId;
 use runvil_journal::{ForkPoint, StopCondition};
+use runvil_types::{Error, ErrorFact};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
@@ -334,13 +335,7 @@ impl ToolContext {
                 Ok(providers) => result["providers"] = json!(providers),
                 Err(err) => {
                     return ToolOutcome::diagnostic(
-                        &Diagnostic::new(
-                            ExitKind::Provider,
-                            "auth.discovery_error",
-                            err.to_string(),
-                            "Model discovery failed.",
-                            "Check the provider or set discover to false.",
-                        ),
+                        &discovery_error(&err),
                         &Redactor::from_env(None),
                     );
                 }
@@ -348,6 +343,30 @@ impl ToolContext {
         }
         ToolOutcome::ok(result)
     }
+}
+
+fn discovery_error(error: &Error) -> Diagnostic {
+    if error.facts.get(&ErrorFact::Reason).and_then(Value::as_str) == Some("unknown_provider") {
+        let ids = agent_auth::catalog()
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Diagnostic::new(
+            ExitKind::UsageOrCheck,
+            "auth.unknown_provider",
+            error.message.clone(),
+            "Unknown credential provider identifier.",
+            format!("Pass one of the supported providers ({ids})."),
+        );
+    }
+    Diagnostic::new(
+        ExitKind::Provider,
+        "auth.discovery_error",
+        error.to_string(),
+        "Model discovery failed.",
+        "Check the provider or set discover to false.",
+    )
 }
 
 impl From<AdmissionError> for ToolOutcome {

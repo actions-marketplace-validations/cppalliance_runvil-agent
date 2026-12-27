@@ -16,6 +16,24 @@ use fixture::Daemon;
 const KEY: &str = "65876797-3782-4f43-a8a7-9f352e871275";
 
 #[tokio::test]
+async fn unknown_model_provider_returns_a_usage_diagnostic() {
+    let daemon = Daemon::start().await;
+    let output = daemon.request(&["models", "--provider", "unknown"]).await;
+    daemon.shutdown().await;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let body: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("structured tool error");
+    assert_eq!(body["exit_code"], 2);
+    assert_eq!(body["diagnostic"]["code"], "auth.unknown_provider");
+    assert!(
+        body["next_step"]
+            .as_str()
+            .expect("provider list")
+            .contains("openai")
+    );
+}
+
+#[tokio::test]
 async fn recover_workspace_job_and_inspect_its_only_recording() {
     let daemon = Daemon::start().await;
     let workspace = daemon.open_snapshot().await;
