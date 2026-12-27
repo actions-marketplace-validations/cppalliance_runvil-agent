@@ -6,9 +6,6 @@ use std::process::ExitCode;
 use agent_host::Redactor;
 pub(crate) use agent_host::{Diagnostic, ExitKind};
 use clap::ValueEnum;
-use runvil_types::ErrorCode;
-
-use crate::cli::CliError;
 
 /// Diagnostic serialization format on `stderr`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
@@ -32,23 +29,12 @@ pub(crate) fn exit_code(kind: ExitKind) -> ExitCode {
     ExitCode::from(kind.code())
 }
 
-#[must_use]
-pub(crate) fn from_cli_error(error: CliError) -> Diagnostic {
-    Diagnostic::new(
-        ExitKind::UsageOrCheck,
-        "cli.usage",
-        error.message,
-        ErrorCode::InvalidValue.prose(),
-        error.fix,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU32;
 
     use agent_host::{HostError, HostFailure, SourceSpan};
-    use runvil_types::{Error, ErrorFact};
+    use runvil_types::{Error, ErrorCode, ErrorFact};
     use serde_json::{Value, json};
 
     use super::*;

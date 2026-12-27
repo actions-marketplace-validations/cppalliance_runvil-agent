@@ -16,9 +16,10 @@ use clap::{Args, Command, CommandFactory, FromArgMatches, Parser, Subcommand};
 use runvil::harness::RunId;
 use runvil_client::RateLimit;
 use runvil_journal::{ForkPoint, StopCondition};
+use runvil_types::ErrorCode;
 use serde_json::{Map, Value};
 
-use crate::diagnostics::ErrorFormat;
+use crate::diagnostics::{Diagnostic, ErrorFormat, ExitKind};
 
 pub(crate) use daemon::DaemonArgs;
 
@@ -808,9 +809,21 @@ pub(crate) struct InspectArchiveArgs {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CliError {
-    pub(crate) message: String,
-    pub(crate) fix: String,
+    message: String,
+    fix: String,
     pub(crate) error_format: ErrorFormat,
+}
+
+impl CliError {
+    pub(crate) fn into_diagnostic(self) -> Diagnostic {
+        Diagnostic::new(
+            ExitKind::UsageOrCheck,
+            "cli.usage",
+            self.message,
+            ErrorCode::InvalidValue.prose(),
+            self.fix,
+        )
+    }
 }
 
 impl fmt::Display for CliError {
@@ -1884,6 +1897,10 @@ mod tests {
         let missing_prompt = parse(["--error-format", "json"]).unwrap_err();
         assert_eq!(missing_prompt.message, "missing required prompt file");
         assert_eq!(missing_prompt.error_format, ErrorFormat::Json);
+        let diag = missing_prompt.into_diagnostic();
+        assert_eq!(diag.code(), "cli.usage");
+        assert_eq!(diag.exit_kind(), ExitKind::UsageOrCheck);
+        assert_eq!(diag.message(), "missing required prompt file");
 
         let conflict = parse(["a.md", "--input", "x", "--input-file", "in.json"]).unwrap_err();
         assert_eq!(

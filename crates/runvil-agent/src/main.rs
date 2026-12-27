@@ -36,7 +36,7 @@ fn main() -> ExitCode {
         Err(error) => {
             let error_format = error.error_format;
             let redactor = Redactor::from_env(None);
-            let diag = diagnostics::from_cli_error(error);
+            let diag = error.into_diagnostic();
             eprintln!("{}", diagnostics::render(&diag, error_format, &redactor));
             if error_format == ErrorFormat::Text {
                 eprintln!("\n{}", cli::usage());
