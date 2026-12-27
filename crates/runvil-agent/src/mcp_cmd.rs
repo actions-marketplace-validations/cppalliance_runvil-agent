@@ -100,7 +100,8 @@ async fn run_service_install(
         out,
         "\nAdd to `.cursor/mcp.json` (or Claude Code / Codex config):"
     );
-    let _ = writeln!(out, "{}", cursor_http_mcp_snippet(port));
+    let snippet_port = status.daemon.as_ref().map_or(port, |d| d.port);
+    let _ = writeln!(out, "{}", cursor_http_mcp_snippet(snippet_port));
     let _ = writeln!(
         out,
         "(Optional stdio fallback when the service is not installed and `runvil` is on PATH: {{\"command\": \"runvil\", \"args\": [\"mcp\"]}})"

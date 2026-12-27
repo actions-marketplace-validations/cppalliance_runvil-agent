@@ -1,9 +1,5 @@
 //! Embeds the Runvil application icon into the Windows `runvil.exe` binary.
 
-#[cfg(not(windows))]
-fn main() {}
-
-#[cfg(windows)]
 fn main() {
     use std::env;
     use std::fs;
@@ -42,8 +38,17 @@ fn main() {
         Ok("x86") => "x86",
         _ => "x64",
     };
-    let rc_exe = find_rc_exe(arch)
-        .unwrap_or_else(|| panic!("could not locate Windows SDK rc.exe for architecture `{arch}`"));
+    let Some(rc_exe) = find_rc_exe(arch) else {
+        #[cfg(windows)]
+        panic!("could not locate Windows SDK rc.exe for architecture `{arch}`");
+        #[cfg(not(windows))]
+        {
+            println!(
+                "cargo:warning=could not locate rc.exe for `{arch}`; skipping Windows icon embedding"
+            );
+            return;
+        }
+    };
 
     let status = Command::new(&rc_exe)
         .args(["/nologo", "/fo"])
@@ -60,7 +65,6 @@ fn main() {
     println!("cargo:rustc-link-arg-bin=runvil={}", res_path.display());
 }
 
-#[cfg(windows)]
 fn find_rc_exe(arch: &str) -> Option<std::path::PathBuf> {
     use std::env;
     use std::fs;

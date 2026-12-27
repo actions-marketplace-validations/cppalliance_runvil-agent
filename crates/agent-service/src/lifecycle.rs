@@ -270,6 +270,20 @@ async fn wait_for_daemon_exit(
 const DAEMON_STARTUP_LOG: &str = "daemon-startup.log";
 const MAX_STARTUP_STDERR_BYTES: usize = 2048;
 
+fn open_startup_log(dir: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+        opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    }
+    opts.open(dir.join(DAEMON_STARTUP_LOG))
+}
+
 fn read_startup_stderr(dir: &Path) -> Option<String> {
     use std::io::Read as _;
 
@@ -277,6 +291,7 @@ fn read_startup_stderr(dir: &Path) -> Option<String> {
     let mut file = std::fs::File::open(&path).ok()?;
     let mut buf = vec![0_u8; MAX_STARTUP_STDERR_BYTES];
     let n = file.read(&mut buf).ok()?;
+    drop(file);
     let _ = std::fs::remove_file(&path);
     buf.truncate(n);
     let text = String::from_utf8_lossy(&buf).trim().to_owned();
@@ -290,12 +305,7 @@ fn clear_startup_stderr(dir: &Path) {
 fn spawn_detached_daemon(config: &ServiceConfig, dir: &Path) -> Result<Child, ServiceError> {
     let exe = config.resolve_exe_path()?;
     let args = build_daemon_spawn_args(config);
-    let stderr = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(dir.join(DAEMON_STARTUP_LOG))
-        .map_or_else(|_| Stdio::null(), Stdio::from);
+    let stderr = open_startup_log(dir).map_or_else(|_| Stdio::null(), Stdio::from);
 
     let mut cmd = Command::new(&exe);
     cmd.args(&args)
@@ -747,5 +757,16 @@ mod tests {
         assert!(text.starts_with("error[mcp.config]: "));
         assert_eq!(text.len(), MAX_STARTUP_STDERR_BYTES);
         assert!(!log_path.exists());
+    }
+
+    #[test]
+    fn clear_startup_stderr_removes_log_while_open() {
+        let dir = TempDir::new().expect("tempdir");
+        let log_path = dir.path().join(DAEMON_STARTUP_LOG);
+        let mut handle = open_startup_log(dir.path()).expect("open startup log");
+        handle.write_all(b"started\n").expect("write startup log");
+        clear_startup_stderr(dir.path());
+        assert!(!log_path.exists());
+        drop(handle);
     }
 }

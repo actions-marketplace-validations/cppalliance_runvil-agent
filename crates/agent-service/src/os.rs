@@ -462,6 +462,7 @@ fn escape_systemd_quoted(value: &str) -> String {
     out
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn encode_utf16le_bom(text: &str) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(2 + text.len() * 2);
     bytes.extend_from_slice(&[0xFF, 0xFE]);

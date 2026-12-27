@@ -1112,13 +1112,20 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 }
 
 async fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> io::Result<()> {
+    let has_cache_control = resp
+        .extra_headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("cache-control"));
     let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
         resp.status,
         resp.reason,
         resp.content_type,
         resp.body.len()
     );
+    if !has_cache_control {
+        head.push_str("Cache-Control: no-store\r\n");
+    }
     for (name, val) in &resp.extra_headers {
         head.push_str(name);
         head.push_str(": ");
@@ -1408,6 +1415,13 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("image/png")
         );
+        let icon_cc: Vec<&str> = icon_res
+            .headers()
+            .get_all("cache-control")
+            .iter()
+            .map(|v| v.to_str().expect("cache-control utf8"))
+            .collect();
+        assert_eq!(icon_cc, vec!["public, max-age=86400"]);
         let fav_res = client
             .get(format!("{base}/favicon.ico"))
             .send()
@@ -1421,6 +1435,13 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("image/x-icon")
         );
+        let fav_cc: Vec<&str> = fav_res
+            .headers()
+            .get_all("cache-control")
+            .iter()
+            .map(|v| v.to_str().expect("cache-control utf8"))
+            .collect();
+        assert_eq!(fav_cc, vec!["public, max-age=86400"]);
     }
 
     #[tokio::test]
