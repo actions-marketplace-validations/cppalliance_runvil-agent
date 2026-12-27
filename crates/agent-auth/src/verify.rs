@@ -122,7 +122,7 @@ pub async fn verify_credential(
     let base = validate_http_base(base_url)?;
 
     if entry.kind != ProviderKind::Model || entry.probe == ProbeKind::OpenrouterKey {
-        return probe_special_http(entry, base.url(), secret).await;
+        return probe_special_http(entry, &base, secret).await;
     }
     let key = SecretString::new(secret)?;
     let endpoint = Endpoint::new(&entry.id, entry.model_provider()?, base, Some(key))?;
@@ -357,7 +357,7 @@ fn outcome_from_models_result(
 
 async fn probe_special_http(
     entry: &ProviderEntry,
-    base: &str,
+    base: &BaseUrl,
     secret: &str,
 ) -> Result<VerifyOutcome, Error> {
     let client = Client::builder()
@@ -371,28 +371,32 @@ async fn probe_special_http(
             )
         })?;
 
-    let req = if entry.probe == ProbeKind::OpenrouterKey {
-        client.get(format!("{base}/auth/key")).bearer_auth(secret)
-    } else if entry.probe == ProbeKind::BraveSearch {
-        client
-            .get(format!("{base}/web/search"))
+    let root = base.url();
+    let req = match (entry.kind, entry.probe) {
+        (ProviderKind::Model, ProbeKind::OpenrouterKey) => {
+            client.get(format!("{root}/auth/key")).bearer_auth(secret)
+        }
+        (ProviderKind::Search, ProbeKind::BraveSearch) => client
+            .get(format!("{root}/web/search"))
             .header("x-subscription-token", secret)
-            .query(&[("q", "runvil"), ("count", "1")])
-    } else if entry.id == "huggingface" {
-        if !base.starts_with("https://") && !BaseUrl::new(base)?.is_loopback() {
+            .query(&[("q", "runvil"), ("count", "1")]),
+        (ProviderKind::Asset, ProbeKind::HuggingFaceWhoami) => {
+            if !root.starts_with("https://") && !base.is_loopback() {
+                return Err(Error::setup(
+                    "invalid_url",
+                    "use HTTPS or a loopback URL for Hub tokens",
+                ));
+            }
+            client
+                .get(format!("{root}/api/whoami-v2"))
+                .bearer_auth(secret)
+        }
+        _ => {
             return Err(Error::setup(
-                "invalid_url",
-                "use HTTPS or a loopback URL for Hub tokens",
+                "invalid_provider",
+                "unsupported credential probe",
             ));
         }
-        client
-            .get(format!("{base}/api/whoami-v2"))
-            .bearer_auth(secret)
-    } else {
-        return Err(Error::setup(
-            "invalid_provider",
-            "unsupported credential probe",
-        ));
     };
 
     let response = match req.send().await {
@@ -409,7 +413,7 @@ async fn probe_special_http(
         200..=299 => Ok(VerifyOutcome::Valid {
             message: format!("{} accepted the API key (HTTP {code})", entry.display_name),
         }),
-        429 if entry.id == "huggingface" => Ok(VerifyOutcome::Unreachable {
+        429 if entry.probe == ProbeKind::HuggingFaceWhoami => Ok(VerifyOutcome::Unreachable {
             message: "Hugging Face Hub rate limited verification (HTTP 429). Retry later.".into(),
         }),
         429 => Ok(VerifyOutcome::ValidRateLimited {
@@ -870,6 +874,30 @@ mod tests {
             }
         });
         (url, seen, task)
+    }
+
+    #[tokio::test]
+    async fn rate_limits_depend_on_the_probe_not_the_provider_name() {
+        for (id, path, accepted) in [
+            ("huggingface", "/api/whoami-v2", false),
+            ("openrouter", "/auth/key", true),
+            ("brave", "/web/search", true),
+        ] {
+            let (url, seen, task) =
+                serve_ping_seq(vec![("429 Too Many Requests", "text/plain", "", None)]).await;
+            let mut entry = find_provider(id).unwrap().clone();
+            entry.id = String::from("test-alias");
+            let outcome = super::verify_credential(&entry, "mock-key", &url)
+                .await
+                .unwrap();
+            task.await.unwrap();
+            assert!(seen.lock().unwrap()[0].starts_with(&format!("GET /mcp{path}")));
+            if accepted {
+                assert!(matches!(outcome, VerifyOutcome::ValidRateLimited { .. }));
+            } else {
+                assert!(matches!(outcome, VerifyOutcome::Unreachable { .. }));
+            }
+        }
     }
 
     fn ping_target(url: String) -> super::ResolvedMcpHttp {

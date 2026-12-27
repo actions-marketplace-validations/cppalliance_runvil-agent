@@ -1811,7 +1811,7 @@ html, body {
   }
 
   function renderProviderRow(p, focus) {
-    const hub = p.key_env === 'HF_TOKEN';
+    const hub = p.kind === 'asset';
     const isOpen = state.expandedId === p.id;
     const row = document.createElement('div');
     row.className = 'provider-row'
@@ -2516,7 +2516,7 @@ html, body {
       const payload = {};
       if (candidate) payload.value = candidate;
       const provider = state.providers.find(p => p.id === id);
-      if (candidate && provider.key_env === 'HF_TOKEN') {
+      if (candidate && provider.kind === 'asset') {
         payload.base_url = urlDraft ?? provider.effective_base_url;
       } else if (urlDraft?.trim() && urlDraft.trim() !== provider.effective_base_url) {
         payload.base_url = urlDraft.trim();
