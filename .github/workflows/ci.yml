@@ -29,6 +29,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ runner.environment == 'github-hosted' }}
       - name: Clippy
         env:
           CARGO_BUILD_WARNINGS: deny
@@ -73,6 +75,8 @@ jobs:
         if: runner.os != 'Windows' || runner.environment != 'self-hosted' || steps.win-toolchain.outputs.install == 'true'
       - uses: Swatinem/rust-cache@v2
         if: runner.os != 'Windows' || runner.environment != 'self-hosted'
+        with:
+          save-if: ${{ runner.environment == 'github-hosted' }}
       - name: Build test targets
         run: cargo test --locked --workspace --all-targets --all-features --no-run
       - name: Run tests
@@ -155,6 +159,7 @@ jobs:
         if: runner.os != 'Windows' || runner.environment != 'self-hosted'
         with:
           key: installer-smoke-${{ matrix.target }}
+          save-if: ${{ runner.environment == 'github-hosted' }}
       - name: Build runvil binary
         env:
           RUSTFLAGS: ${{ matrix.ext == 'zip' && '-C target-feature=+crt-static' || '' }}
@@ -264,6 +269,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: msrv-1.95
+          save-if: ${{ runner.environment == 'github-hosted' }}
       - name: Check MSRV
         run: cargo check --locked --workspace --all-targets --all-features
 
@@ -275,6 +281,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ runner.environment == 'github-hosted' }}
       - name: Docs
         run: cargo doc --locked --workspace --no-deps --all-features --document-private-items
 
