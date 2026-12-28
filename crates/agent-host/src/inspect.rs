@@ -1020,6 +1020,18 @@ fn record_json(seq: usize, sr: &StoredRecord, redactor: &Redactor, max_bytes: us
     if let Some(metrics) = sr.metrics_json() {
         obj.insert("metrics".into(), redactor.redact_json(metrics));
     }
+    if sr.record.kind == RecordKind::Answer
+        && let Some(reason) = sr
+            .answer
+            .as_ref()
+            .and_then(|answer| answer.pointer("/Err/facts/finish_reason"))
+            .and_then(Value::as_str)
+    {
+        obj.insert(
+            "finish_reason".into(),
+            Value::String(redactor.redact_str(reason).into_owned()),
+        );
+    }
     Value::Object(obj)
 }
 
@@ -1133,5 +1145,21 @@ mod tests {
         let preview = render_file_slice("note", bytes, 12, &redactor);
         assert_eq!(preview["text"], "value: [REDA");
         assert_eq!(preview["truncated"], true);
+    }
+
+    #[test]
+    fn failed_answer_record_exposes_finish_reason() {
+        let stored = StoredRecord {
+            record: Record {
+                task_id: "0".into(),
+                task_seq: 2,
+                effect_id: Some(1),
+                kind: RecordKind::Answer,
+                payload: json!({"Chat":{"Err":{"kind":"empty_reply","message":"empty"}}}),
+            },
+            answer: Some(json!({"Err":{"code":"empty_reply","facts":{"finish_reason":"length"}}})),
+        };
+        let row = record_json(2, &stored, &Redactor::default(), 256);
+        assert_eq!(row["finish_reason"], "length");
     }
 }

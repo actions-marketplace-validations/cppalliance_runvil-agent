@@ -302,10 +302,13 @@ fn write_record_window(out: &mut String, key: &str, window: &Value) {
                 "ANSWER"
             };
             let metrics_tag = format_effect_metrics_tag(&row["metrics"]);
+            let finish_tag = row["finish_reason"]
+                .as_str()
+                .map_or_else(String::new, |reason| format!(" finish_reason={reason}"));
             let preview = format_preview(&payload.to_string(), 320);
             let _ = write!(
                 out,
-                "{label} seq={}{metrics_tag} {preview}",
+                "{label} seq={}{finish_tag}{metrics_tag} {preview}",
                 row["task_seq"]
             );
         }

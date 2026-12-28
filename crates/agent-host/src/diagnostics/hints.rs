@@ -529,6 +529,19 @@ fn build_runtime_fix_hint(error: &Error, offline: bool) -> String {
         ErrorCode::ToolLoopExhausted => String::from(
             "Raise `max_tool_iterations` in the prompt front matter or simplify the section's tool loop.",
         ),
+        ErrorCode::EmptyReply => {
+            let reason = error
+                .facts
+                .get(&ErrorFact::FinishReason)
+                .and_then(Value::as_str);
+            if reason == Some("length") && error.message.contains("reasoning") {
+                String::from(
+                    "The reply hit `max_tokens` during reasoning. Raise `max_tokens`, lower the reasoning effort or budget, or disable thinking for this call.",
+                )
+            } else {
+                String::from(ErrorCode::EmptyReply.prose())
+            }
+        }
         ErrorCode::Canceled => String::from(
             "Inspect the `--trace` log for partial progress, and increase `--timeout <SECONDS>` if the run timed out.",
         ),
@@ -578,5 +591,17 @@ mod tests {
                 reason == "packs_unavailable"
             );
         }
+    }
+
+    #[test]
+    fn empty_reply_length_during_reasoning_suggests_token_and_effort_controls() {
+        let error = Error::empty_reply_for(true, Some("length"));
+        let (_, _, fix) = classify_runvil(&error, Stage::Runtime, false, "test.md");
+        assert!(fix.contains("max_tokens"), "{fix}");
+        assert!(fix.contains("reasoning"), "{fix}");
+
+        let plain = Error::empty_reply_for(false, Some("stop"));
+        let (_, _, plain_fix) = classify_runvil(&plain, Stage::Runtime, false, "test.md");
+        assert_eq!(plain_fix, ErrorCode::EmptyReply.prose());
     }
 }
