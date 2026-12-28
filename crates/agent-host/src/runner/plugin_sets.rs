@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use runvil_harness::harness::{
-    Plugin, PluginInfo, PluginReport, PluginSource, PromptSet, load_plugin, load_plugin_file,
+    HostResources, Plugin, PluginInfo, PluginReport, PluginSource, PromptSet, load_plugin,
+    load_plugin_file,
 };
 use runvil_harness::{Host, PluginSet};
 use runvil_types::{Error, ErrorCode, ErrorFact, make_failure_error, with_fact};
@@ -31,11 +32,8 @@ pub(super) struct Selection {
 }
 
 impl Selection {
-    pub(super) fn install(
-        &self,
-        credentials: serde_json::Map<String, Value>,
-    ) -> Result<Arc<Approved>, Vec<Error>> {
-        let mut builder = PluginSet::builder().with_credentials(credentials);
+    pub(super) fn install(&self, resources: HostResources) -> Result<Arc<Approved>, Vec<Error>> {
+        let mut builder = PluginSet::builder().with_resources(resources);
         let mut paths = BTreeSet::new();
         for file in &self.files {
             if !paths.insert(&file.path) {
@@ -421,9 +419,12 @@ impl SharedRuntime {
         let approved = self.plugins.select(key)?;
         let config = super::rag::Settings::for_process(downloads);
         let attach = || {
+            let mut resources = HostResources::new();
+            let _ = config.provide(&mut resources, false, None, false);
             Host::builder(Arc::new(PromptSet::new()))
                 .with_plugins(approved.set.clone())
-                .build_with_settings(|p| config.for_plugin(p, false))
+                .with_resources(resources)
+                .build()
         };
         let Some(scope) = &self.scope else {
             return Ok((attach(), approved));

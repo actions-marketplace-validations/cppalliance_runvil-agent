@@ -105,8 +105,14 @@ impl Routing {
         }
     }
 
-    pub(super) fn resources(&self) -> Result<HostResources, Error> {
+    pub(super) fn resources(&self, offline: bool) -> Result<HostResources, Error> {
         let mut resources = HostResources::new();
+        super::rag::Settings::for_process(!offline).provide(
+            &mut resources,
+            offline,
+            None,
+            false,
+        )?;
         match self {
             Self::Fresh { resolved } => {
                 let current = resolved.web_search.clone();

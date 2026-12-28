@@ -1,5 +1,4 @@
 //! Application-owned settings for the linked RAG Plugin.
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use runvil_harness::PluginSet;
@@ -41,21 +40,7 @@ impl Settings {
         }
     }
 
-    pub(super) fn configure_startup(
-        &self,
-        document: &mut serde_json::Map<String, Value>,
-        startup: super::Startup,
-    ) {
-        if self.downloads
-            && startup == super::Startup::Live
-            && let Some(dir) = &self.directory
-            && dir.is_absolute()
-        {
-            document.insert("ragPrefetch".into(), json!(dir));
-        }
-    }
-
-    fn value(&self, offline: bool) -> Value {
+    pub(super) fn value(&self, offline: bool, hub: Option<&Value>, prefetch: bool) -> Value {
         let policy = if self.downloads && !offline {
             "on_demand"
         } else {
@@ -64,53 +49,52 @@ impl Settings {
         let mut rag = json!({"download_policy": policy});
         if let Some(dir) = &self.directory {
             rag["embeddings_dir"] = json!(dir);
+            if prefetch && !offline && self.downloads && dir.is_absolute() {
+                rag["prefetch_dir"] = json!(dir);
+            }
         }
         if let Some(path) = &self.runtime {
             rag["runtime_path"] = json!(path);
         }
+        if !offline && let Some(hub) = hub {
+            rag["hub"] = hub.clone();
+        }
         rag
     }
 
-    pub(super) fn apply(&self, settings: &mut BTreeMap<String, Value>, offline: bool) {
-        if let Some(rag) = settings.get_mut("rag") {
-            *rag = self.value(offline);
-        }
-    }
-
-    pub(super) fn for_plugin(
+    pub(super) fn provide(
         &self,
-        plugin: &runvil_harness::harness::Plugin,
+        resources: &mut runvil_harness::harness::HostResources,
         offline: bool,
-    ) -> Option<Value> {
-        if !matches!(plugin.source(), PluginSource::Linked) || plugin.name() != "rag" {
-            return None;
-        }
-        Some(self.value(offline))
+        hub: Option<&Value>,
+        prefetch: bool,
+    ) -> Result<(), runvil_types::Error> {
+        let value = self.value(offline, hub, prefetch);
+        resources.provide("runvil/rag", move || Some(value.clone()))
     }
 }
 
 #[test]
 fn prefetch_is_only_authorized_at_fresh_online_startup() {
-    use super::Startup;
     let dir = std::env::temp_dir();
-    for (startup, downloads, allowed) in [
-        (Startup::Live, true, true),
-        (Startup::Live, false, false),
-        (Startup::Offline, false, false),
-        (Startup::Continuation, true, false),
+    for (downloads, offline, prefetch, expected_policy, expect_dir) in [
+        (true, false, true, "on_demand", true),
+        (false, false, true, "cache_only", false),
+        (true, true, true, "cache_only", false),
+        (true, false, false, "on_demand", false),
     ] {
         let settings = Settings {
             directory: Some(dir.clone()),
             runtime: None,
             downloads,
         };
-        let mut document = serde_json::Map::new();
-        settings.configure_startup(&mut document, startup);
+        let value = settings.value(offline, Some(&json!({"token": "secret"})), prefetch);
+        assert_eq!(value["download_policy"], expected_policy);
         assert_eq!(
-            document.get("ragPrefetch").cloned(),
-            allowed.then(|| json!(dir))
+            value.get("prefetch_dir").cloned(),
+            expect_dir.then(|| json!(dir))
         );
-        assert_eq!(settings.value(true)["download_policy"], "cache_only");
+        assert_eq!(value.get("hub").is_some(), !offline);
     }
 }
 

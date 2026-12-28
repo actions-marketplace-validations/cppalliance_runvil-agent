@@ -61,6 +61,12 @@ impl fmt::Debug for Origin {
     }
 }
 
+struct AppResources {
+    mcp_base: Option<Value>,
+    rag_hub: Option<Value>,
+    web_search: Option<runvil_host::client::WebSearchResource>,
+}
+
 pub(super) struct Application {
     pub(super) model: ModelOptions,
     pub(super) plugins: PluginOptions,
@@ -68,10 +74,30 @@ pub(super) struct Application {
     pub(super) host: Arc<Host>,
     servers: Vec<String>,
     mcp_secrets: Vec<SecretString>,
+    resources: AppResources,
     task_storage: Option<PathBuf>,
     pub(super) searched_dirs: Vec<PathBuf>,
     pub(super) live: bool,
     rag: super::rag::Settings,
+}
+
+fn compose_resources(
+    mcp: Option<&Value>,
+    rag: &super::rag::Settings,
+    rag_hub: Option<&Value>,
+    web_search: Option<&runvil_host::client::WebSearchResource>,
+    offline: bool,
+    prefetch: bool,
+) -> Result<runvil_harness::harness::HostResources, Error> {
+    let mut resources = runvil_harness::harness::HostResources::new();
+    if !offline && let Some(mcp) = mcp.cloned() {
+        resources.provide("runvil/mcp", move || Some(mcp.clone()))?;
+    }
+    rag.provide(&mut resources, offline, rag_hub, prefetch)?;
+    if !offline && let Some(search) = web_search.cloned() {
+        runvil_host::provide_web_search(&mut resources, move || Some(search.clone()))?;
+    }
+    Ok(resources)
 }
 
 impl Application {
@@ -92,11 +118,30 @@ impl Application {
         }
     }
 
+    pub(super) fn resources(
+        &self,
+        offline: bool,
+        prefetch: bool,
+        mcp_override: Option<&Value>,
+    ) -> Result<runvil_harness::harness::HostResources, Error> {
+        compose_resources(
+            mcp_override.or(self.resources.mcp_base.as_ref()),
+            &self.rag,
+            self.resources.rag_hub.as_ref(),
+            self.resources.web_search.as_ref(),
+            offline,
+            prefetch,
+        )
+    }
+
     pub(super) fn execution_host(&self, offline: bool) -> Arc<Host> {
         if offline && self.live {
+            let mut resources = runvil_harness::harness::HostResources::new();
+            let _ = self.rag.provide(&mut resources, true, None, false);
             return Host::builder(Arc::new(PromptSet::new()))
                 .with_plugins(self.approved.set.clone())
-                .build_with_settings(|p| self.rag.for_plugin(p, true));
+                .with_resources(resources)
+                .build();
         }
         self.host.clone()
     }
@@ -223,6 +268,52 @@ fn unique_servers<'de, D: serde::Deserializer<'de>>(
     d.deserialize_map(Unique)
 }
 
+struct McpStartup {
+    doc: Option<Value>,
+    servers: Vec<String>,
+    secrets: Vec<SecretString>,
+    task_storage: Option<PathBuf>,
+}
+
+fn mcp_startup_doc(
+    startup: Startup,
+    credentials: Option<&super::CredentialPolicy>,
+) -> Result<McpStartup, Error> {
+    let mut mcp_doc = serde_json::Map::new();
+    if startup == Startup::Continuation {
+        mcp_doc.insert("deferred".into(), Value::Bool(true));
+    }
+    let configured = configured_servers(credentials)?;
+    let mut servers = Vec::new();
+    servers.extend(configured.file_servers.keys().cloned());
+    servers.extend(configured.resolved_servers.keys().cloned());
+    let task_storage = if servers.is_empty() {
+        None
+    } else {
+        let dir = task_directory()?;
+        if let Some(path) = &dir {
+            mcp_doc.insert("taskDirectory".into(), json!(path));
+        }
+        dir
+    };
+    if !configured.file_servers.is_empty() {
+        mcp_doc.insert("servers".into(), Value::Object(configured.file_servers));
+    }
+    if !configured.resolved_servers.is_empty() {
+        mcp_doc.insert(
+            "resolvedServers".into(),
+            Value::Object(configured.resolved_servers),
+        );
+    }
+    let doc = (!mcp_doc.is_empty()).then_some(Value::Object(mcp_doc));
+    Ok(McpStartup {
+        doc,
+        servers,
+        secrets: configured.secrets,
+        task_storage,
+    })
+}
+
 fn install(
     model: ModelOptions,
     plugins: PluginOptions,
@@ -245,78 +336,67 @@ fn install(
         allow_system_dir: !plugins.no_default && !plugins.no_system,
         allow_builtins: !plugins.no_default,
     })?;
-    let mut document = serde_json::Map::new();
     let mut servers = Vec::new();
     let mut mcp_secrets = Vec::new();
+    let mut mcp_base = None;
+    let mut rag_hub = None;
+    let mut web_search = None;
     let mut task_storage = None;
     if live {
-        if startup == Startup::Continuation {
-            document.insert("mcpDeferred".into(), Value::Bool(true));
-        }
-        let configured = configured_servers(credentials)?;
-        servers.extend(configured.file_servers.keys().cloned());
-        servers.extend(configured.resolved_servers.keys().cloned());
-        if !servers.is_empty() {
-            task_storage = task_directory()?;
-            if let Some(dir) = &task_storage {
-                document.insert("mcpTaskDirectory".into(), json!(dir));
-            }
-        }
-        mcp_secrets = configured.secrets;
-        document.insert("mcpServers".into(), Value::Object(configured.file_servers));
-        if !configured.resolved_servers.is_empty() {
-            document.insert(
-                "mcpResolvedServers".into(),
-                Value::Object(configured.resolved_servers),
-            );
-        }
-        let providers: serde_json::Map<String, Value> = model
-            .endpoints
-            .iter()
-            .map(|e| {
-                (
-                    e.id().to_owned(),
-                    json!({"base_url":e.base_url().url(),"key":e.key().map(SecretString::expose_secret)}),
-                )
-            })
-            .collect();
-        document.insert("providers".into(), Value::Object(providers));
+        let mcp = mcp_startup_doc(startup, credentials)?;
+        mcp_base = mcp.doc;
+        servers = mcp.servers;
+        mcp_secrets = mcp.secrets;
+        task_storage = mcp.task_storage;
         if let Some((base_url, token)) = &model.hub {
             let mut hub = json!({"base_url":base_url});
             if let Some(token) = token {
                 hub["token"] = json!(token.expose_secret());
             }
-            document.insert("rag".into(), hub);
+            rag_hub = Some(hub);
         } else if model
             .invalid_endpoint_urls
             .iter()
             .any(|id| id == "huggingface")
         {
-            document.insert("rag".into(), json!({"base_url":""}));
+            rag_hub = Some(json!({"base_url":""}));
         }
-        if let Some(search) =
-            broker::direct_search(&model, model.search_rps, &mut Redactor::default())?
-        {
-            document.insert(
-                "runvil/web-search".into(),
-                serde_json::to_value(search).map_err(|_| error("invalid search configuration"))?,
-            );
-        }
+        web_search = broker::direct_search(&model, model.search_rps, &mut Redactor::default())?;
     }
     let rag = super::rag::Settings::for_process(live);
-    if load_builtins {
-        rag.configure_startup(&mut document, startup);
-    }
+    // Keep offline startup load resources empty so Web stays open to per-run
+    // search credentials if an offline replay transitions to a live continuation.
+    let install_resources = if live {
+        compose_resources(
+            mcp_base.as_ref(),
+            &rag,
+            rag_hub.as_ref(),
+            web_search.as_ref(),
+            false,
+            load_builtins && startup == Startup::Live,
+        )?
+    } else {
+        runvil_harness::harness::HostResources::new()
+    };
     let approved = Selection::new(files, load_builtins)
-        .and_then(|s| s.install(document))
+        .and_then(|s| s.install(install_resources))
         .map_err(|errs| {
             errs.into_iter()
                 .next()
                 .unwrap_or_else(|| error("installation failed"))
         })?;
+    let host_resources = compose_resources(
+        mcp_base.as_ref(),
+        &rag,
+        rag_hub.as_ref(),
+        web_search.as_ref(),
+        !live,
+        false,
+    )?;
     let host = Host::builder(Arc::new(PromptSet::new()))
         .with_plugins(approved.set.clone())
-        .build_with_settings(|p| rag.for_plugin(p, false));
+        .with_resources(host_resources)
+        .build();
     Ok(Application {
         model,
         plugins,
@@ -324,6 +404,11 @@ fn install(
         host,
         servers,
         mcp_secrets,
+        resources: AppResources {
+            mcp_base,
+            rag_hub,
+            web_search,
+        },
         task_storage,
         searched_dirs,
         live,
@@ -528,7 +613,7 @@ struct Opened {
     info: WorkspaceInfo,
     host: Arc<Host>,
     application: Arc<Application>,
-    settings: BTreeMap<String, Value>,
+    mcp_doc: Option<Value>,
     finder: Arc<AgentPromptFinder>,
     roles: BTreeMap<String, String>,
 }
@@ -551,11 +636,11 @@ impl Workspace {
     pub(super) fn execution_host(&self, offline: bool) -> Result<Arc<Host>, Error> {
         let app = &self.0.application;
         if offline && app.live {
-            let mut settings = self.0.settings.clone();
-            app.rag.apply(&mut settings, true);
+            let resources = app.resources(true, false, self.0.mcp_doc.as_ref())?;
             return Host::builder(self.0.finder.clone())
                 .with_plugins(app.approved.set.clone())
-                .build_selected(&settings);
+                .with_resources(resources)
+                .build_selected(&self.0.info.plugins);
         }
         Ok(self.0.host.clone())
     }
@@ -774,7 +859,7 @@ fn open(app: &Arc<Application>, dir: &Path) -> Result<Workspace, Error> {
         },
         |p| p.enable,
     ))?;
-    let mut settings: BTreeMap<_, _> = plugins.iter().map(|p| (p.clone(), json!({}))).collect();
+    let mut mcp_doc = app.resources.mcp_base.clone();
     let mut servers = Vec::new();
     let explicit_servers = config.mcp.is_some();
     if let Some(selection) = config.mcp {
@@ -782,14 +867,19 @@ fn open(app: &Arc<Application>, dir: &Path) -> Result<Workspace, Error> {
         if app.live && servers.iter().any(|s| !app.servers.contains(s)) {
             return Err(error("workspace names an unconfigured MCP server"));
         }
-        let slot = settings
-            .get_mut("mcp")
-            .ok_or_else(|| error("workspace must enable mcp to select servers"))?;
-        *slot = json!({"servers":servers});
-    } else if settings.contains_key("mcp") {
+        if !plugins.iter().any(|p| p == "mcp") {
+            return Err(error("workspace must enable mcp to select servers"));
+        }
+        let mut obj = match mcp_doc.unwrap_or_else(|| json!({})) {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        obj.insert("allowed".into(), json!(servers));
+        mcp_doc = Some(Value::Object(obj));
+    } else if plugins.iter().any(|p| p == "mcp") {
         servers.clone_from(&app.servers);
     }
-    if let Some(mcp) = settings.get_mut("mcp")
+    if plugins.iter().any(|p| p == "mcp")
         && let Some(store) = &app.task_storage
     {
         protect_tasks(store, dir)?;
@@ -798,12 +888,18 @@ fn open(app: &Arc<Application>, dir: &Path) -> Result<Workspace, Error> {
             .ok()
             .and_then(|path| path.into_os_string().into_string().ok())
             .ok_or_else(|| error("cannot resolve MCP task workspace identity"))?;
-        mcp["taskScope"] = Value::String(scope);
+        let mut obj = match mcp_doc.unwrap_or_else(|| json!({})) {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        obj.insert("taskScope".into(), Value::String(scope));
+        mcp_doc = Some(Value::Object(obj));
     }
-    app.rag.apply(&mut settings, false);
+    let resources = app.resources(!app.live, false, mcp_doc.as_ref())?;
     let host = Host::builder(finder.clone())
         .with_plugins(app.approved.set.clone())
-        .build_selected(&settings)?;
+        .with_resources(resources)
+        .build_selected(&plugins)?;
     let mut models = app.defaults();
     models.extend(config.models.clone());
     let info = WorkspaceInfo {
@@ -821,7 +917,7 @@ fn open(app: &Arc<Application>, dir: &Path) -> Result<Workspace, Error> {
         info,
         host,
         application: app.clone(),
-        settings,
+        mcp_doc,
         finder,
         roles: config.models,
     })))

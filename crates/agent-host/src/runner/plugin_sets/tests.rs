@@ -14,7 +14,7 @@ fn has_pack(set: &runvil_harness::PluginSet, name: &str) -> bool {
 #[test]
 fn both_plugin_sets_only_mark_opted_in_builtins_stateless() {
     let selection = Selection::new(Vec::new(), true).unwrap();
-    let installed = selection.install(serde_json::Map::new()).unwrap();
+    let installed = selection.install(HostResources::new()).unwrap();
     let selected = PluginSets::default().select(&selection).unwrap();
     for (approved, started) in [(&installed, true), (&selected, false)] {
         let plugins = approved.set.plugins();
@@ -116,7 +116,7 @@ impl runvil_plugin_sdk::Plugin for OtherWeb {
     const PACKS: &'static [runvil_plugin_sdk::PackInfo] =
         <web_plugin::Web as runvil_plugin_sdk::Plugin>::PACKS;
 
-    fn load() -> Result<Self, runvil_plugin_sdk::Refusal> {
+    fn load(_resources: &str) -> Result<Self, runvil_plugin_sdk::Refusal> {
         Ok(Self)
     }
 }

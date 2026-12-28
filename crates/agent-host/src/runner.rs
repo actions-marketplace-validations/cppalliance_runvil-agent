@@ -573,7 +573,9 @@ impl SharedRuntime {
                 )
             })?;
             Selection::new(discovered.files, discovered.load_builtins)
-                .and_then(|selection| selection.install(serde_json::Map::default()))
+                .and_then(|selection| {
+                    selection.install(runvil_harness::harness::HostResources::new())
+                })
                 .map_err(|errors| {
                     HostFailure::new(
                         plugin_failure(errors, None),
@@ -1195,6 +1197,29 @@ fn resolve_or_take_args(
         .map_err(|error| enrich_parse_error(error, discovery, &[], &[]))
 }
 
+fn run_resources_override(
+    env: &ExecEnv,
+    routing: &live::Routing,
+) -> Result<Option<runvil_harness::harness::HostResources>, Error> {
+    if env
+        .hooks
+        .runtime
+        .application
+        .as_ref()
+        .is_some_and(|app| app.live)
+    {
+        return Ok(None);
+    }
+    let offline = env.request.model.offline
+        || env
+            .hooks
+            .runtime
+            .application
+            .as_ref()
+            .is_some_and(|app| !app.live);
+    routing.resources(offline).map(Some)
+}
+
 async fn build_run_setup(
     host: &Host,
     env: &mut ExecEnv,
@@ -1218,20 +1243,11 @@ async fn build_run_setup(
     })?;
 
     // Playback can start without credentials, then retry an unanswered
-    // inference and reach a new search. Only a live startup supplied Web
-    // with its resource. Otherwise let the Driver provide it on first use.
-    let resources = if env
-        .hooks
-        .runtime
-        .application
-        .as_ref()
-        .is_some_and(|app| app.live)
-    {
-        Ok(runvil_harness::harness::HostResources::new())
-    } else {
-        routing.resources()
-    }
-    .map_err(|error| plugin_failure(vec![error], Some(&env.assets.discovery)))?;
+    // inference and reach a new search. Only a live startup supplied Host
+    // with its full authorized resources; preserve them by leaving the
+    // run override absent. Otherwise let the Driver provide it on first use.
+    let resources = run_resources_override(env, &routing)
+        .map_err(|error| plugin_failure(vec![error], Some(&env.assets.discovery)))?;
     env.hooks.check_cancel()?;
     if let Some(session) = &env.jstate.session {
         let metadata = metadata::snapshot(env);
@@ -1294,7 +1310,12 @@ async fn build_run_setup(
     } else {
         setup
     };
-    Ok((setup.vfs(vfs).resources(resources), trace_recorder))
+    let setup = setup.vfs(vfs);
+    let setup = match resources {
+        Some(resources) => setup.resources(resources),
+        None => setup,
+    };
+    Ok((setup, trace_recorder))
 }
 
 async fn drive_and_finalize(
