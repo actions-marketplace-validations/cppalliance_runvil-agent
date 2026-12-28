@@ -116,13 +116,19 @@ impl Redactor {
     /// borrowed slice when `input` contains zero matches.
     #[must_use]
     pub fn redact_str<'a>(&self, input: &'a str) -> Cow<'a, str> {
+        let secrets = self.secrets.read().unwrap_or_else(PoisonError::into_inner);
+        Self::scrub(input, &secrets)
+    }
+
+    /// Drop optional telemetry while the job is registering credentials.
+    pub(crate) fn try_redact_str<'a>(&self, input: &'a str) -> Option<Cow<'a, str>> {
+        let secrets = self.secrets.try_read().ok()?;
+        Some(Self::scrub(input, &secrets))
+    }
+
+    fn scrub<'a>(input: &'a str, secrets: &[String]) -> Cow<'a, str> {
         let mut current = Cow::Borrowed(input);
-        for secret in self
-            .secrets
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-        {
+        for secret in secrets {
             if current.contains(secret.as_str()) {
                 current = Cow::Owned(current.replace(secret.as_str(), REDACTED));
             }
@@ -332,6 +338,13 @@ mod tests {
             redactor.redact_str("Bearer resolved-token"),
             "Bearer [REDACTED]"
         );
+    }
+
+    #[test]
+    fn preview_skips_busy_credentials() {
+        let redactor = Redactor::default();
+        let _writer = redactor.secrets.write().unwrap();
+        assert!(redactor.try_redact_str("secret").is_none());
     }
 
     #[test]

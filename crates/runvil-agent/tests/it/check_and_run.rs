@@ -825,7 +825,17 @@ write = ["logs"]
         "original"
     );
     assert!(!prompts.join("logs/out.txt").exists());
+    fs::write(project.join("src/main.rs"), "// TODO allowed").unwrap();
+    fs::write(project.join("src/notes.txt"), "TODO excluded").unwrap();
+    fs::write(project.join("hidden/private.rs"), "// TODO private").unwrap();
+    let search = run("return tools.call('std/grep', {path='/src', pattern='TODO', glob='*.rs'})");
+    assert!(search.status.success(), "{search:?}");
+    let matches = String::from_utf8(search.stdout).unwrap();
+    assert!(matches.contains("/src/main.rs"), "{matches}");
+    assert!(matches.contains("1:// TODO allowed"), "{matches}");
+    assert_eq!(matches.matches("TODO").count(), 1, "{matches}");
     for script in [
+        "return tools.call('std/grep', {path='/hidden', pattern='TODO', glob='*.rs'})",
         "return tools.call('std/write', {path='/src/in.txt', contents='forbidden'})",
         "return tools.call('std/read', {path='/hidden/other.txt'})",
     ] {

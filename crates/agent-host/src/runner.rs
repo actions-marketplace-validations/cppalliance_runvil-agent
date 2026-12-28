@@ -1311,6 +1311,12 @@ async fn build_run_setup(
         setup
     };
     let setup = setup.vfs(vfs);
+    let setup = if let Some(progress) = env.hooks.progress.clone() {
+        let redactor = env.redactor.clone();
+        setup.tool_output(move |id, text| progress.tool_output(id.get(), text, &redactor))
+    } else {
+        setup
+    };
     let setup = match resources {
         Some(resources) => setup.resources(resources),
         None => setup,
@@ -2576,6 +2582,92 @@ mod tests {
         );
         let trace_text = fs::read_to_string(&trace_path).unwrap();
         assert!(!trace_text.contains(secret), "{trace_text}");
+    }
+
+    #[tokio::test]
+    async fn grep_previews_reach_only_live_progress() {
+        let temp = TempDir::new().unwrap();
+        let workdir = temp.path().join("project");
+        fs::create_dir(&workdir).unwrap();
+        for n in 0..64 {
+            fs::write(workdir.join(format!("{n}.rs")), "// TODO").unwrap();
+        }
+        let prompt = temp.path().join("search.md");
+        fs::write(
+            &prompt,
+            "---\nname: search\ndescription: Search\nrunvil: 0\nuses: [std]\n---\n\n## Run\n\n```lua\nreturn tools.call('std/grep', {pattern='TODO', glob='*.rs'})\n```\n",
+        )
+        .unwrap();
+        let path = temp.path().join("search.db");
+        let trace = temp.path().join("search.jsonl");
+        let mut req = test_request(prompt);
+        req.model.offline = true;
+        req.workdir = Some(workdir.clone());
+        req.journal.journal = Some(path.clone());
+        req.trace = Some(TraceTarget::File(trace.clone()));
+        let runtime = SharedRuntime::new();
+        let progress = RunProgress::new();
+        let RunOutcome::Completed {
+            output: Some(matches),
+            run_id: Some(id),
+            ..
+        } = execute_shared(
+            req.clone(),
+            &runtime,
+            RunCancel::new(),
+            Some(progress.clone()),
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected a recorded search");
+        };
+        let snap = progress.snapshot();
+        assert_eq!(snap.tool_calls, 1);
+        assert!(
+            snap.recent_logs.iter().any(|line| {
+                line.starts_with("Tool ")
+                    && line.contains("(untrusted): ")
+                    && line.ends_with(" files searched")
+            }),
+            "{snap:?}"
+        );
+        assert_eq!(matches.matches("// TODO").count(), 64);
+        assert!(!matches.contains("files searched"));
+        assert!(
+            !fs::read_to_string(trace)
+                .unwrap()
+                .contains("files searched")
+        );
+        let journal = Journal::open_existing(&path).await.unwrap().unwrap();
+        for record in journal.records(id).await.unwrap() {
+            assert!(!record.payload.to_string().contains("files searched"));
+        }
+        drop(journal);
+
+        fs::write(workdir.join("0.rs"), "changed").unwrap();
+        req.prompt = None;
+        req.trace = None;
+        req.journal.replay = Some(ReplaySpec {
+            parent_run_id: id,
+            fork_point: ForkPoint::PauseOrEnd,
+        });
+        let replay = RunProgress::new();
+        let RunOutcome::Completed { output, .. } =
+            execute_shared(req, &runtime, RunCancel::new(), Some(replay.clone()))
+                .await
+                .unwrap()
+        else {
+            panic!("expected replay");
+        };
+        assert_eq!(output, Some(matches));
+        assert!(
+            !replay
+                .snapshot()
+                .recent_logs
+                .iter()
+                .any(|line| line.contains("files searched"))
+        );
     }
 
     #[tokio::test]

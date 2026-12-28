@@ -16,6 +16,7 @@ use crate::redact::Redactor;
 
 const MAX_RECENT_LOGS: usize = 10;
 const MAX_LOG_CHARS: usize = 240;
+const MAX_PREVIEW_BYTES: usize = 4096;
 
 /// Cloneable external cancellation handle passed to [`crate::execute_shared`].
 #[derive(Clone)]
@@ -204,6 +205,35 @@ impl RunProgress {
         self.inner.notify.notify_waiters();
     }
 
+    /// A preview is disposable. Drop oversized chunks whole so the input
+    /// limit cannot cut a credential in half before redaction.
+    pub(crate) fn tool_output(&self, id: u64, text: &str, redactor: &Redactor) {
+        if text.len() > MAX_PREVIEW_BYTES {
+            return;
+        }
+        let Some(clean) = redactor.try_redact_str(text) else {
+            return;
+        };
+        let clean = clean.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let label = format!("Tool {id} (untrusted): ");
+        let preview: String = label
+            .chars()
+            .chain(clean.escape_debug())
+            .take(MAX_LOG_CHARS)
+            .collect();
+        let Ok(mut state) = self.inner.state.try_lock() else {
+            return;
+        };
+        state.sequence = state.sequence.saturating_add(1);
+        state.last_message.clone_from(&preview);
+        remember_log(&mut state, preview);
+        drop(state);
+        self.inner.notify.notify_waiters();
+    }
+
     fn observe_record(&self, record: &Record, redactor: &Redactor) {
         let mut guard = self
             .inner
@@ -303,11 +333,14 @@ fn accumulate_chat_tokens(snap: &mut ProgressSnapshot, usage: &Value) {
 
 fn push_log(snap: &mut ProgressSnapshot, raw: &str, redactor: &Redactor) {
     let clean = redactor.redact_str(raw);
-    let truncated: String = clean.chars().take(MAX_LOG_CHARS).collect();
+    remember_log(snap, clean.chars().take(MAX_LOG_CHARS).collect());
+}
+
+fn remember_log(snap: &mut ProgressSnapshot, message: String) {
     if snap.recent_logs.len() >= MAX_RECENT_LOGS {
         snap.recent_logs.remove(0);
     }
-    snap.recent_logs.push(truncated);
+    snap.recent_logs.push(message);
 }
 
 fn format_summary_line(snap: &ProgressSnapshot) -> String {
@@ -442,6 +475,37 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn tool_previews_are_bounded_redacted_and_disposable() {
+        let progress = RunProgress::new();
+        let mut redactor = Redactor::default();
+        let shared = redactor.clone();
+        redactor.add_secret("private-key");
+        let held = progress.inner.state.lock().unwrap();
+        progress.tool_output(1, "busy", &shared);
+        drop(held);
+        progress.tool_output(2, &"x".repeat(MAX_PREVIEW_BYTES + 1), &shared);
+        progress.tool_output(3, "\n", &shared);
+        assert_eq!(progress.snapshot(), ProgressSnapshot::default());
+
+        progress.tool_output(4, "private-key\r\n\u{1b}[2J\u{202e}done", &shared);
+        let snap = progress.snapshot();
+        assert_eq!(snap.sequence, 1);
+        assert_eq!(snap.tool_calls, 0);
+        assert_eq!(snap.recent_logs, std::slice::from_ref(&snap.last_message));
+        assert_eq!(
+            snap.last_message,
+            r"Tool 4 (untrusted): [REDACTED]\r\n\u{1b}[2J\u{202e}done"
+        );
+        for id in 5..20 {
+            progress.tool_output(id, &"界".repeat(MAX_LOG_CHARS), &shared);
+        }
+        let snap = progress.snapshot();
+        assert_eq!(snap.recent_logs.len(), MAX_RECENT_LOGS);
+        assert_eq!(snap.last_message.chars().count(), MAX_LOG_CHARS);
+        assert!(snap.last_message.starts_with("Tool 19 (untrusted): "));
+    }
 
     #[test]
     fn counts_live_core_records_once_and_excludes_failed_rounds() {

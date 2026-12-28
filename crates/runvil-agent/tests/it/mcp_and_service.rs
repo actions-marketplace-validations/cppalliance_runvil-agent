@@ -10,7 +10,91 @@ use std::process::{ChildStdin, ChildStdout, Stdio};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::common::{MockOpenAi, bin, isolated_bin};
+use crate::common::{
+    MockHttpServer, MockOpenAi, bin, http_ok_response, isolated_bin, read_http_request,
+};
+
+#[test]
+fn mcp_plugin_calls_once_online_and_makes_no_requests_offline() {
+    let (tx, requests) = std::sync::mpsc::channel();
+    let server = MockHttpServer::start(move |mut stream| {
+        let Some((_, body)) = read_http_request(&mut stream) else {
+            return;
+        };
+        let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        tx.send(request.clone()).unwrap();
+        let result = match request["method"].as_str() {
+            Some("initialize") => json!({
+                "protocolVersion":"2025-11-25","capabilities":{"tools":{}},
+                "serverInfo":{"name":"fixture","version":"1"}
+            }),
+            Some("tools/list") => {
+                json!({"tools":[{"name":"greet","inputSchema":{"type":"object"}}]})
+            }
+            Some("tools/call") => json!({"content":[{"type":"text","text":"hello fixture"}]}),
+            Some("notifications/initialized") => {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 202 Accepted\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                );
+                return;
+            }
+            _ => Value::Null,
+        };
+        let reply = if result.is_null() {
+            json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32601,"message":"unsupported"}})
+        } else {
+            json!({"jsonrpc":"2.0","id":request["id"],"result":result})
+        };
+        let _ = stream.write_all(&http_ok_response("application/json", &reply.to_string()));
+    });
+    let temp = TempDir::new().unwrap();
+    let config = temp.path().join("mcp.json");
+    let url = format!("http://{}/mcp", server.addr());
+    fs::write(
+        &config,
+        json!({"mcpServers":{"demo":{"url":url}}}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("main.md"),
+        "---\nrunvil: 0\nname: test\ndescription: Test MCP\nuses: [mcp]\n---\n\n## Run\n\n```lua\nreturn tools.call('mcp/structured', {server='demo', tool='greet'}).text\n```\n",
+    ).unwrap();
+    let run = || {
+        let mut command = isolated_bin(temp.path());
+        command
+            .current_dir(temp.path())
+            .env("RUNVIL_MCP_CONFIG", &config)
+            .env_remove("RUNVIL_JOURNAL")
+            .env_remove("RUNVIL_MCP_TASK_DIR")
+            .args(["main.md", "--no-keyring"]);
+        command
+    };
+    let offline = run().arg("--offline").output().unwrap();
+    assert!(!offline.status.success(), "{offline:?}");
+    assert!(
+        String::from_utf8_lossy(&offline.stderr).contains("mcp"),
+        "{offline:?}"
+    );
+    assert!(requests.try_recv().is_err());
+    let live = run()
+        .args(["--model", "openai/mock-model"])
+        .env("OPENAI_API_KEY", "fixture")
+        .env("OPENAI_BASE_URL", format!("http://{}/v1", server.addr()))
+        .output()
+        .unwrap();
+    assert!(live.status.success(), "{live:?}");
+    assert_eq!(
+        String::from_utf8(live.stdout).unwrap().trim(),
+        "hello fixture"
+    );
+    server.stop();
+    let calls: Vec<_> = requests
+        .try_iter()
+        .filter(|r| r["method"] == "tools/call")
+        .collect();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["params"]["name"], "greet");
+}
 
 #[test]
 fn stopped_daemon_is_a_runtime_failure_without_a_receipt_lookup_hint() {
