@@ -836,7 +836,7 @@ async fn assemble_host(
             let host = if let Origin::Workspace(ws) = origin {
                 ws.execution_host(offline).map_err(|err| vec![err])?
             } else {
-                app.execution_host(offline)
+                app.execution_host(offline).map_err(|err| vec![err])?
             };
             return Ok((host, app.approved.clone()));
         }

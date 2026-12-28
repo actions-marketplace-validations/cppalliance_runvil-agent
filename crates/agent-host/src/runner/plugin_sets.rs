@@ -418,12 +418,14 @@ impl SharedRuntime {
         self.check_scope().map_err(|error| vec![error])?;
         let approved = self.plugins.select(key)?;
         let config = super::rag::Settings::for_process(downloads);
+        let mut resources = HostResources::new();
+        config
+            .provide(&mut resources, false, None, false)
+            .map_err(|error| vec![error])?;
         let attach = || {
-            let mut resources = HostResources::new();
-            let _ = config.provide(&mut resources, false, None, false);
             Host::builder(Arc::new(PromptSet::new()))
                 .with_plugins(approved.set.clone())
-                .with_resources(resources)
+                .with_resources(resources.clone())
                 .build()
         };
         let Some(scope) = &self.scope else {

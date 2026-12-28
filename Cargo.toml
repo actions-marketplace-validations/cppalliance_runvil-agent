@@ -51,7 +51,7 @@ tokio-util = "0.7"
 toml = "1"
 url = "2"
 urls-plugin = { package = "plugin-urls", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-urls", rev = "0d3e5d4df14e10954fb5850a4f86a90e38e64b91", default-features = false }
-web-plugin = { package = "plugin-web", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-web", rev = "cec8645a6fdbc3af51eb2015d2020ee24b0c2bf7", default-features = false }
+web-plugin = { package = "plugin-web", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-web", rev = "0dfd0aed2082092332e75e7bdb00d9b8ed0c1055", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

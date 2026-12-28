@@ -134,16 +134,16 @@ impl Application {
         )
     }
 
-    pub(super) fn execution_host(&self, offline: bool) -> Arc<Host> {
+    pub(super) fn execution_host(&self, offline: bool) -> Result<Arc<Host>, Error> {
         if offline && self.live {
             let mut resources = runvil_harness::harness::HostResources::new();
-            let _ = self.rag.provide(&mut resources, true, None, false);
-            return Host::builder(Arc::new(PromptSet::new()))
+            self.rag.provide(&mut resources, true, None, false)?;
+            return Ok(Host::builder(Arc::new(PromptSet::new()))
                 .with_plugins(self.approved.set.clone())
                 .with_resources(resources)
-                .build();
+                .build());
         }
-        self.host.clone()
+        Ok(self.host.clone())
     }
 
     fn defaults(&self) -> BTreeMap<String, String> {
