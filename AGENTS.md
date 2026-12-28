@@ -33,7 +33,7 @@ The loaded Web Plugin owns the Core search client. Clones share one limiter per 
 
 ## Verification
 
-For shared interface changes, run `cargo local-check-all` from the Agent root after editing and `cargo local-test-all` before handoff, in addition to the pinned checks below. See [CONTRIBUTING.md](CONTRIBUTING.md) for the sibling layout and local workflow.
+For shared interface changes, run `cargo local-check-all` from the sibling `runvil` root after editing and `cargo local-test-all` before handoff, in addition to the pinned checks below. See [../runvil/CONTRIBUTING.md](../runvil/CONTRIBUTING.md) for the sibling layout and local workflow.
 
 Run before every commit:
 
