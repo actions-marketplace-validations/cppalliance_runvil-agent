@@ -12,7 +12,7 @@ use runvil_host::keys::{
     ModelSourceState, ProbeKind, ProviderEntry, ProviderKind, ResolvedMcpHttp, validate_http_base,
     validate_secret,
 };
-use runvil_types::{Error, ErrorCode, ModelDescriptor, SecretString};
+use runvil_types::{Error, ErrorCode, ModelDescriptor, SecretString, ThinkingSupport};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -87,6 +87,12 @@ pub struct DiscoveredModel {
     pub context: Option<u32>,
     /// Maximum output tokens when reported.
     pub max_output: Option<u32>,
+    /// Whether the model supports thinking controls when known.
+    pub thinking: Option<ThinkingSupport>,
+    /// Supported reasoning effort levels when known.
+    pub effort_levels: Vec<String>,
+    /// Default reasoning effort level when known.
+    pub default_effort: Option<String>,
 }
 
 /// Result of enumerating `/models` for one configured provider.
@@ -340,6 +346,9 @@ fn to_discovered(info: ModelDescriptor) -> DiscoveredModel {
         kind,
         context: info.context.map(std::num::NonZeroU32::get),
         max_output: info.max_output.map(std::num::NonZeroU32::get),
+        thinking: info.thinking,
+        effort_levels: info.effort_levels,
+        default_effort: info.default_effort,
     }
 }
 
@@ -1086,5 +1095,28 @@ mod tests {
         assert_eq!(names[7], "gemini-2.5-pro-preview-2025-05-19");
         assert_eq!(names[8], "gemini-2.5-flash-preview-tts");
         assert_eq!(names[9], "text-embedding-004");
+    }
+
+    #[test]
+    fn discovered_model_serializes_thinking_capabilities() {
+        let info = super::ModelDescriptor::new(
+            runvil_types::ModelId::new("deepseek", "deepseek-flash").unwrap(),
+            "deepseek-flash",
+            std::num::NonZeroU32::new(1_048_576),
+            Some(super::ThinkingSupport::Switchable),
+        )
+        .with_max_output(std::num::NonZeroU32::new(393_216))
+        .with_effort_levels(vec!["low".into(), "high".into(), "max".into()])
+        .with_default_effort("high");
+        let model = super::to_discovered(info);
+        let json = serde_json::to_value(&model).unwrap();
+        assert_eq!(json["context"], 1_048_576);
+        assert_eq!(json["max_output"], 393_216);
+        assert_eq!(json["thinking"], "switchable");
+        assert_eq!(
+            json["effort_levels"],
+            serde_json::json!(["low", "high", "max"])
+        );
+        assert_eq!(json["default_effort"], "high");
     }
 }
