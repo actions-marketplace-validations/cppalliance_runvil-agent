@@ -943,7 +943,8 @@ async fn detached_job_gets_a_full_idle_window_after_completion() {
     .expect("start");
     let dir = TempDir::new().expect("prompt directory");
     let prompt = dir.path().join("slow.md");
-    // Finish before the four-second idle tick, after the original deadline.
+    // Wait for completion so Windows CI load cannot race a fixed sleep; completion
+    // itself must keep the server alive for a full three-second idle window.
     std::fs::write(&prompt, SLOW.replace("0.35", "3.5")).expect("slow prompt");
     let submitted = modern_rpc(
         &loopback_client(),
@@ -957,17 +958,16 @@ async fn detached_job_gets_a_full_idle_window_after_completion() {
     let id = submitted["structuredContent"]["job_id"]
         .as_str()
         .expect("receipt");
-    tokio::time::sleep(Duration::from_millis(4500)).await;
-    let requested = Instant::now();
     let receipt = modern_rpc(
         &loopback_client(),
         &handle,
         2,
         "tools/call",
-        json!({"name":"runvil_get_job","arguments":{"job_id":id,"wait_seconds":0}}),
+        json!({"name":"runvil_get_job","arguments":{"job_id":id,"wait_seconds":10}}),
         false,
     )
     .await;
+    let completed_at = Instant::now();
     assert_eq!(
         receipt["structuredContent"]["status"], "completed",
         "{receipt}"
@@ -975,7 +975,7 @@ async fn detached_job_gets_a_full_idle_window_after_completion() {
     tokio::time::timeout(Duration::from_secs(7), handle.wait())
         .await
         .expect("idle shutdown");
-    assert!(requested.elapsed() >= Duration::from_secs(3));
+    assert!(completed_at.elapsed() >= Duration::from_secs(3));
 }
 
 #[tokio::test]
