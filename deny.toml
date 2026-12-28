@@ -57,6 +57,7 @@ allow-git = [
     "https://github.com/cppalliance/runvil-plugin-rag",
     "https://github.com/cppalliance/runvil-plugin-bashkit",
     "https://github.com/cppalliance/runvil-plugin-std",
+    "https://github.com/cppalliance/runvil-plugin-terminal",
     "https://github.com/cppalliance/runvil-plugin-urls",
     "https://github.com/cppalliance/runvil-plugin-web",
 ]

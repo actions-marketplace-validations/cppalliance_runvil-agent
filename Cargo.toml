@@ -41,6 +41,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.11"
 std-plugin = { package = "plugin-std", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-std", rev = "3612eaf931bcfc234a8baed87e50db4c733b8019", default-features = false }
+terminal-plugin = { package = "plugin-terminal", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-terminal", rev = "6b0862ccd27f2e73d41d83b787a2ce3dd9bdc2d6", default-features = false }
 subtle = { version = "2", default-features = false }
 syn = { version = "3", features = ["full"] }
 tempfile = "3"

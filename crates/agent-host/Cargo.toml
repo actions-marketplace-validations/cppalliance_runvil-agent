@@ -22,6 +22,7 @@ runvil-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 std-plugin.workspace = true
+terminal-plugin.workspace = true
 tokio.workspace = true
 url.workspace = true
 urls-plugin.workspace = true

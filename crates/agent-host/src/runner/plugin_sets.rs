@@ -48,7 +48,8 @@ impl Selection {
                 .with_plugin(runvil_plugin_sdk::entry::<urls_plugin::Urls>)
                 .with_plugin(runvil_plugin_sdk::entry::<lexical_plugin::Lexical>)
                 .with_plugin(runvil_plugin_sdk::entry::<mcp_plugin::Mcp>)
-                .with_plugin(runvil_plugin_sdk::entry::<rag_plugin::Rag>);
+                .with_plugin(runvil_plugin_sdk::entry::<rag_plugin::Rag>)
+                .with_plugin(runvil_plugin_sdk::entry::<terminal_plugin::Terminal>);
         }
         let (set, reports) = builder.build();
         let (active, warnings) = inspect_reports(&reports, self)?;
@@ -256,6 +257,7 @@ impl PluginSets {
                     self.linked::<urls_plugin::Urls>(),
                     self.linked::<lexical_plugin::Lexical>(),
                     self.linked::<rag_plugin::Rag>(),
+                    self.linked::<terminal_plugin::Terminal>(),
                 ]);
             }
             let mut failures = Vec::new();
