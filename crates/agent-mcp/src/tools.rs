@@ -14,7 +14,7 @@ use agent_host::{
     inspect_recording, list_runs_json, normalize_roles,
 };
 use runvil_harness::harness::RunId;
-use runvil_journal::{ForkPoint, StopCondition};
+use runvil_harness_journal::{ForkPoint, StopCondition};
 use runvil_types::{Error, ErrorFact};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;

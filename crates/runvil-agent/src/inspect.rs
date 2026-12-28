@@ -12,7 +12,7 @@ mod text;
 use std::num::NonZeroUsize;
 
 use agent_host::{InspectKind, InspectQuery, Redactor};
-use runvil_journal::TokenTotals;
+use runvil_harness_journal::TokenTotals;
 
 use crate::cli::{InspectArgs, RunsArgs};
 use crate::diagnostics::{Diagnostic, ExitKind};
@@ -115,7 +115,7 @@ mod tests {
 
     use agent_host::{InspectReport, PluginOptions, RunRequest};
     use runvil_harness::harness::RunId;
-    use runvil_journal::{
+    use runvil_harness_journal::{
         CallUsage, Journal, Launch, RunInfo, RunStatus, RunUsageReport, SectionSpan, SectionUsage,
     };
     use runvil_types::Timestamp;

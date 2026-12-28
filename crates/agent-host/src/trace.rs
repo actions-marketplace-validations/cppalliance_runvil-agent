@@ -1,19 +1,16 @@
-//! Secret-redacted JSONL trace recorder and no-op recorder implementations.
+//! Secret-redacted JSONL trace observer.
 
 use std::fs::{File, OpenOptions};
-use std::future;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use runvil_harness::event::Event;
 use runvil_harness::harness::{
-    self, PluginSource, Record, RecordKind, RunId, RunMeta, RunRecorder, StopAt,
+    self, PluginSource, Record, RecordKind, RecordObserver, RunId, RunMeta, StopAt,
 };
-use runvil_journal::RecordObserver;
-use runvil_types::{BoxFuture, Error, ErrorFact, Timestamp, with_fact};
+use runvil_types::{Error, ErrorFact, Timestamp, with_fact};
 use serde_json::{Map, Value, json};
 
 use crate::discovery::ensure_parent_dir;
@@ -49,11 +46,6 @@ pub(crate) struct TraceRecorder {
     redactor: Redactor,
     header: TraceRunHeader,
     state: Mutex<TraceState>,
-}
-
-#[derive(Debug)]
-pub(crate) struct NoopRecorder {
-    next_id: AtomicI64,
 }
 
 #[derive(Debug)]
@@ -100,7 +92,6 @@ impl<'a> EntryMeta<'a> {
 struct TraceState {
     sink: TraceSink,
     seq: u64,
-    next_run_id: i64,
     active_run_id: Option<RunId>,
     ended: bool,
 }
@@ -149,7 +140,6 @@ impl TraceRecorder {
             state: Mutex::new(TraceState {
                 sink,
                 seq: 0,
-                next_run_id: 1,
                 active_run_id: None,
                 ended: false,
             }),
@@ -234,35 +224,6 @@ impl TraceRecorder {
         })
     }
 
-    fn record_begin_sync(&self, started_at: Timestamp) -> Result<RunId, Error> {
-        let mut state = self.lock();
-        let id = RunId::from_raw(state.next_run_id);
-        state.next_run_id += 1;
-        state.active_run_id = Some(id);
-        state.ended = false;
-
-        write_entry(
-            &mut state,
-            &self.redactor,
-            EntryMeta::host(started_at, Some(id.get()), "run_start"),
-            self.run_start_payload(),
-        )
-        .map_err(harness::make_recorder_error)?;
-        Ok(id)
-    }
-
-    fn record_item_sync(&self, run: RunId, kind: &str, mut record: Record) -> Result<(), Error> {
-        let payload = std::mem::take(&mut record.payload);
-        let mut state = self.lock();
-        write_entry(
-            &mut state,
-            &self.redactor,
-            EntryMeta::record(now_timestamp(), run, kind, &record),
-            payload,
-        )
-        .map_err(harness::make_recorder_error)
-    }
-
     fn record_stop_sync(&self, run: RunId, stop: &StopAt) -> Result<(), Error> {
         let payload = json!({
             "after": stop.after,
@@ -294,39 +255,6 @@ impl TraceRecorder {
 
     fn lock(&self) -> MutexGuard<'_, TraceState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl RunRecorder for TraceRecorder {
-    fn begin_run(&self, meta: RunMeta) -> BoxFuture<'_, Result<RunId, Error>> {
-        Box::pin(future::ready(self.record_begin_sync(meta.started_at)))
-    }
-
-    fn append(&self, run: RunId, record: Record) -> BoxFuture<'_, Result<(), Error>> {
-        let kind = classify_record_kind(&record);
-        Box::pin(future::ready(self.record_item_sync(run, kind, record)))
-    }
-
-    fn append_event<'a>(
-        &'a self,
-        run: RunId,
-        record: Record,
-        event: &'a Event,
-    ) -> BoxFuture<'a, Result<(), Error>> {
-        let kind = classify_event_kind(event);
-        Box::pin(future::ready(self.record_item_sync(run, kind, record)))
-    }
-
-    fn record_stop(&self, run: RunId, stop: StopAt) -> BoxFuture<'_, Result<(), Error>> {
-        Box::pin(future::ready(self.record_stop_sync(run, &stop)))
-    }
-
-    fn end_run(
-        &self,
-        run: RunId,
-        result: Result<String, Error>,
-    ) -> BoxFuture<'_, Result<(), Error>> {
-        Box::pin(future::ready(self.record_end_sync(run, &result)))
     }
 }
 
@@ -369,36 +297,12 @@ impl RecordObserver for TraceRecorder {
         );
     }
 
+    fn on_stop(&self, run: RunId, stop: StopAt) {
+        let _ = self.record_stop_sync(run, &stop);
+    }
+
     fn on_run_end(&self, run: RunId, result: &Result<String, Error>) {
         let _ = self.record_end_sync(run, result);
-    }
-}
-
-impl NoopRecorder {
-    #[must_use]
-    pub(crate) fn new() -> Self {
-        Self {
-            next_id: AtomicI64::new(1),
-        }
-    }
-}
-
-impl RunRecorder for NoopRecorder {
-    fn begin_run(&self, _meta: RunMeta) -> BoxFuture<'_, Result<RunId, Error>> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        Box::pin(future::ready(Ok(RunId::from_raw(id))))
-    }
-
-    fn append(&self, _run: RunId, _record: Record) -> BoxFuture<'_, Result<(), Error>> {
-        Box::pin(future::ready(Ok(())))
-    }
-
-    fn end_run(
-        &self,
-        _run: RunId,
-        _result: Result<String, Error>,
-    ) -> BoxFuture<'_, Result<(), Error>> {
-        Box::pin(future::ready(Ok(())))
     }
 }
 
@@ -521,6 +425,64 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn journal_and_discard_publish_the_same_redacted_live_trace() {
+        use runvil_harness_journal::{Journal, Launch};
+
+        let temp = TempDir::new().unwrap();
+        let journal = Journal::open(&temp.path().join("trace.db")).await.unwrap();
+        let source = "---\nname: demo\ndescription: Demo\nrunvil: 0\n---\n\n## Run\n\n```lua\nstore.write('a', 'secret-42')\nreturn store.read('a')\n```\n";
+        let host = Host::builder(FindTextPrompt::new("demo.md", source)).build();
+        let prompt = host.parse("demo.md").unwrap();
+        let session = journal.start(Launch {
+            prompt: "demo.md".into(),
+            model: None,
+            args: "{}".into(),
+        });
+        let setups = [
+            RunSetup::new(
+                Arc::new(harness::DiscardRecorder::default()),
+                Arc::new(OfflineBroker),
+                Arc::new(tokio::time::sleep),
+            ),
+            session.setup(Arc::new(OfflineBroker), Arc::new(tokio::time::sleep)),
+        ];
+        let mut traces = Vec::new();
+        for (index, setup) in setups.into_iter().enumerate() {
+            let path = temp.path().join(format!("{index}.jsonl"));
+            let trace = TraceRecorder::open(
+                &TraceTarget::File(path.clone()),
+                Redactor::new(["secret-42".to_owned()]),
+                TraceRunHeader {
+                    prompt: "demo.md".into(),
+                    model_origin: None,
+                    offline: true,
+                    plugins: Vec::new(),
+                },
+            )
+            .unwrap();
+            let report = Harness::new(host.clone(), prompt.clone(), setup.observe(Arc::new(trace)))
+                .run()
+                .await
+                .unwrap();
+            assert_eq!(report.result.unwrap(), "secret-42");
+            let text = fs::read_to_string(path).unwrap();
+            assert!(!text.contains("secret-42"));
+            let rows: Vec<Value> = text
+                .lines()
+                .map(|line| {
+                    let mut row: Value = serde_json::from_str(line).unwrap();
+                    row.as_object_mut().unwrap().remove("ts");
+                    row
+                })
+                .collect();
+            assert_eq!(rows.first().unwrap()["kind"], "run_start");
+            assert_eq!(rows.last().unwrap()["kind"], "run_end");
+            traces.push(rows);
+        }
+        assert_eq!(traces[0], traces[1]);
+    }
+
+    #[tokio::test]
     async fn writes_redacted_jsonl_with_error_prose_and_idempotent_forced_cancel() {
         let temp = TempDir::new().unwrap();
         let trace_path = temp.path().join("nested/trace.jsonl");
@@ -548,10 +510,11 @@ mod tests {
         let host = Host::builder(FindTextPrompt::new("demo.md", source)).build();
         let prompt = host.parse("demo.md").unwrap();
         let setup = RunSetup::new(
-            Arc::clone(&recorder) as Arc<dyn RunRecorder>,
+            Arc::new(harness::DiscardRecorder::default()),
             Arc::new(OfflineBroker),
             Arc::new(tokio::time::sleep),
-        );
+        )
+        .observe(recorder.clone());
         let report = Harness::new(host, prompt, setup).run().await.unwrap();
         assert_eq!(report.run_id.get(), 1);
         assert_eq!(report.result.unwrap_err().code, ErrorCode::LuaRuntime);
@@ -587,14 +550,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn noop_recorder_starts_run_ids_at_one() {
-        let noop = Arc::new(NoopRecorder::new());
+    async fn discard_recorder_starts_run_ids_at_one() {
+        let noop = Arc::new(harness::DiscardRecorder::default());
         let source = "---\nname: ok\ndescription: Ok\nrunvil: 0\n---\n\n## Run\n\n```lua\nreturn 'done'\n```\n";
         let host = Host::builder(FindTextPrompt::new("ok.md", source)).build();
         let prompt = host.parse("ok.md").unwrap();
 
         let setup1 = RunSetup::new(
-            Arc::clone(&noop) as Arc<dyn RunRecorder>,
+            noop.clone(),
             Arc::new(OfflineBroker),
             Arc::new(tokio::time::sleep),
         );
@@ -602,11 +565,7 @@ mod tests {
             .run()
             .await
             .unwrap();
-        let setup2 = RunSetup::new(
-            noop as Arc<dyn RunRecorder>,
-            Arc::new(OfflineBroker),
-            Arc::new(tokio::time::sleep),
-        );
+        let setup2 = RunSetup::new(noop, Arc::new(OfflineBroker), Arc::new(tokio::time::sleep));
         let r2 = Harness::new(host, prompt, setup2).run().await.unwrap();
         assert_eq!(r1.run_id.get(), 1);
         assert_eq!(r2.run_id.get(), 2);

@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use runvil_harness::harness::RunId;
-use runvil_journal::{CallUsage, RunUsageReport, SectionUsage, TokenTotals};
+use runvil_harness_journal::{CallUsage, RunUsageReport, SectionUsage, TokenTotals};
 use serde_json::{Map, Value, json};
 
 use super::InspectReport;

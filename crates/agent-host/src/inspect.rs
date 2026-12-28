@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use runvil_harness::harness::{Record, RecordKind, RunId};
-use runvil_journal::{
+use runvil_harness_journal::{
     Journal, MaterializedFiles, RunInfo, RunStatus, RunUsageReport, SectionSpan, StoredRecord,
 };
 use runvil_types::Timestamp;
@@ -590,11 +590,11 @@ impl InspectQuery {
             .await?;
         let records: Vec<_> = stored.iter().map(|row| row.record.clone()).collect();
         let files = self.files(&journal, &records).await?;
-        let mut timeline = runvil_journal::section_timeline(&records);
+        let mut timeline = runvil_harness_journal::section_timeline(&records);
         drop(records);
         let task = self.task.as_deref();
         timeline.retain(|span| task_matches(task, &span.task_id));
-        let usage = runvil_journal::summarize_usage(&stored, None, task)
+        let usage = runvil_harness_journal::summarize_usage(&stored, None, task)
             .with_replayed_records(info.replayed_records);
         let diff_base = if let Some(id) = self.diff {
             let base = journal

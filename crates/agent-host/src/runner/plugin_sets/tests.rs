@@ -19,20 +19,74 @@ fn both_plugin_sets_only_mark_opted_in_builtins_stateless() {
     for (approved, started) in [(&installed, true), (&selected, false)] {
         let plugins = approved.set.plugins();
         let stateless: BTreeSet<_> = approved
-            .stateless_slots
-            .iter()
-            .map(|&slot| plugins[slot].name())
+            .set
+            .plugin_slots()
+            .filter(|(slot, _)| approved.stateless_slots.contains(slot))
+            .map(|(_, plugin)| plugin.name())
             .collect();
+        assert_eq!(stateless.len(), approved.stateless_slots.len());
         assert_eq!(stateless, BTreeSet::from(["std", "web", "urls", "lexical"]));
         assert_eq!(plugins.iter().any(|p| p.name() == "mcp"), started);
         assert!(plugins.iter().any(|p| p.name() == "rag"));
     }
 }
 
+#[test]
+fn selected_rag_uses_the_original_installation_slot() {
+    let selection = Selection::new(Vec::new(), true).unwrap();
+    let approved = PluginSets::default().select(&selection).unwrap();
+    let (slot, plugin) = approved.set.pack_plugin("rag").unwrap();
+    assert_ne!(slot, 0);
+    let selected = approved
+        .set
+        .attach_selected(&["rag".into()], &HostResources::new())
+        .unwrap();
+    let view = selected.plugin_set();
+    let (winner, retained) = view.pack_plugin("rag").unwrap();
+    assert_eq!(winner, slot);
+    assert!(Arc::ptr_eq(retained, plugin));
+    assert!(super::super::rag::restores(view, slot));
+    assert!(!super::super::rag::restores(view, 0));
+    assert!(view.attach().pack_state("std").is_none());
+}
+
+mod lifecycle;
+
+#[test]
+fn only_fresh_loads_read_the_supplied_environment() {
+    let selection = Selection::new(Vec::new(), true).unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut resources = HostResources::new();
+    let count = reads.clone();
+    resources
+        .provide("vendor/probe", move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            Some(Value::Bool(true))
+        })
+        .unwrap();
+    let installed = selection.install(resources.clone()).unwrap();
+    assert!(reads.swap(0, Ordering::Relaxed) > 0);
+    let cache = PluginSets::default();
+    let reused = cache.select(&selection).unwrap();
+    let plugin = reused.set.pack_plugin("std").unwrap().1;
+    assert!(!Arc::ptr_eq(
+        plugin,
+        installed.set.pack_plugin("std").unwrap().1
+    ));
+    let (set, _) = PluginSet::builder()
+        .with_resources(resources)
+        .with_loaded_plugin(plugin.clone())
+        .build();
+    assert!(Arc::ptr_eq(plugin, set.pack_plugin("std").unwrap().1));
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    let _attached = set.attach();
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+}
+
 #[tokio::test]
 async fn replay_refuses_a_shadowing_file_even_with_the_shipped_name_and_version() {
     use crate::{JournalOptions, PluginOptions, ReplaySpec, RunOutcome, RunRequest};
-    use runvil_journal::{ForkPoint, StopCondition};
+    use runvil_harness_journal::{ForkPoint, StopCondition};
     use std::fs;
 
     let root = TempDir::new().unwrap();
@@ -157,7 +211,7 @@ fn rejected_selections_keep_loads_without_pinning_any_versions() {
     };
     let other = app.open_host_scope();
     let (_, approved) = other.host_for(&clean).unwrap();
-    assert_eq!(approved.active.len(), 5);
+    assert_eq!(approved.active.len(), 6);
     assert!(
         runvil_harness::help(
             &approved.set,
@@ -314,7 +368,7 @@ fn canonical_aliases_preserve_allowlist_and_shadow_policy() {
     .unwrap();
     let all = Selection::new(vec![file(PluginTier::PromptDir)], true).unwrap();
     let full = sets.select(&all).unwrap();
-    assert_eq!(full.active.len(), 5);
+    assert_eq!(full.active.len(), 6);
     let approved = sets.select(&only).unwrap();
     assert_eq!(approved.active.len(), 1);
     assert!(!has_pack(&approved.set, "runvil/web"));

@@ -4,7 +4,6 @@ use super::{
     PluginSearchConfig, PromptDiscovery, Redactor, RunRequest, Selection, SharedRuntime, Startup,
     broker, default_user_plugin_dir, discover_plugins, sys,
 };
-use runvil_harness::harness::PromptSet;
 use runvil_harness::vfs::{Op, Policy, RealBackend, Verdict, VfsPath, VfsRef, Writability};
 use runvil_host::keys::KeyStore;
 use runvil_types::{BoxFuture, Error, ErrorCode, ErrorFact, SecretString, ToolId, with_fact};
@@ -61,12 +60,6 @@ impl fmt::Debug for Origin {
     }
 }
 
-struct AppResources {
-    mcp_base: Option<Value>,
-    rag_hub: Option<Value>,
-    web_search: Option<runvil_host::client::WebSearchResource>,
-}
-
 pub(super) struct Application {
     pub(super) model: ModelOptions,
     pub(super) plugins: PluginOptions,
@@ -74,7 +67,7 @@ pub(super) struct Application {
     pub(super) host: Arc<Host>,
     servers: Vec<String>,
     mcp_secrets: Vec<SecretString>,
-    resources: AppResources,
+    mcp_base: Option<Value>,
     task_storage: Option<PathBuf>,
     pub(super) searched_dirs: Vec<PathBuf>,
     pub(super) live: bool,
@@ -118,29 +111,17 @@ impl Application {
         }
     }
 
-    pub(super) fn resources(
-        &self,
-        offline: bool,
-        prefetch: bool,
-        mcp_override: Option<&Value>,
-    ) -> Result<runvil_harness::harness::HostResources, Error> {
-        compose_resources(
-            mcp_override.or(self.resources.mcp_base.as_ref()),
-            &self.rag,
-            self.resources.rag_hub.as_ref(),
-            self.resources.web_search.as_ref(),
-            offline,
-            prefetch,
-        )
+    fn offline_resources(&self) -> Result<runvil_harness::harness::HostResources, Error> {
+        // Reattach with an allowlist: live readers can expose credentials.
+        let mut resources = runvil_harness::harness::HostResources::new();
+        self.rag.provide(&mut resources, true, None, false)?;
+        Ok(resources)
     }
 
     pub(super) fn execution_host(&self, offline: bool) -> Result<Arc<Host>, Error> {
         if offline && self.live {
-            let mut resources = runvil_harness::harness::HostResources::new();
-            self.rag.provide(&mut resources, true, None, false)?;
-            return Ok(Host::builder(Arc::new(PromptSet::new()))
-                .with_plugins(self.approved.set.clone())
-                .with_resources(resources)
+            return Ok(Host::from_plugins(self.approved.set.clone())
+                .with_resources(self.offline_resources()?)
                 .build());
         }
         Ok(self.host.clone())
@@ -393,8 +374,7 @@ fn install(
         !live,
         false,
     )?;
-    let host = Host::builder(Arc::new(PromptSet::new()))
-        .with_plugins(approved.set.clone())
+    let host = Host::from_plugins(approved.set.clone())
         .with_resources(host_resources)
         .build();
     Ok(Application {
@@ -404,11 +384,7 @@ fn install(
         host,
         servers,
         mcp_secrets,
-        resources: AppResources {
-            mcp_base,
-            rag_hub,
-            web_search,
-        },
+        mcp_base,
         task_storage,
         searched_dirs,
         live,
@@ -613,7 +589,6 @@ struct Opened {
     info: WorkspaceInfo,
     host: Arc<Host>,
     application: Arc<Application>,
-    mcp_doc: Option<Value>,
     finder: Arc<AgentPromptFinder>,
     roles: BTreeMap<String, String>,
 }
@@ -636,9 +611,9 @@ impl Workspace {
     pub(super) fn execution_host(&self, offline: bool) -> Result<Arc<Host>, Error> {
         let app = &self.0.application;
         if offline && app.live {
-            let resources = app.resources(true, false, self.0.mcp_doc.as_ref())?;
-            return Host::builder(self.0.finder.clone())
-                .with_plugins(app.approved.set.clone())
+            let resources = app.offline_resources()?;
+            return Host::from_plugins(app.approved.set.clone())
+                .with_prompts(self.0.finder.clone())
                 .with_resources(resources)
                 .build_selected(&self.0.info.plugins);
         }
@@ -755,10 +730,7 @@ impl Policy for FileGrants {
     fn check(&self, op: Op, path: &VfsPath) -> Verdict {
         let path = Path::new(path.as_str().trim_start_matches('/'));
         if self.write.iter().any(|p| path.starts_with(p))
-            || (matches!(
-                op,
-                Op::Read | Op::Exists | Op::Glob | Op::List | Op::Stat | Op::ReadLink
-            ) && self.read.iter().any(|p| path.starts_with(p)))
+            || (op.is_read_only() && self.read.iter().any(|p| path.starts_with(p)))
         {
             Verdict::Allow
         } else {
@@ -859,7 +831,7 @@ fn open(app: &Arc<Application>, dir: &Path) -> Result<Workspace, Error> {
         },
         |p| p.enable,
     ))?;
-    let mut mcp_doc = app.resources.mcp_base.clone();
+    let mut mcp_doc = app.mcp_base.clone();
     let mut servers = Vec::new();
     let explicit_servers = config.mcp.is_some();
     if let Some(selection) = config.mcp {
@@ -895,9 +867,14 @@ fn open(app: &Arc<Application>, dir: &Path) -> Result<Workspace, Error> {
         obj.insert("taskScope".into(), Value::String(scope));
         mcp_doc = Some(Value::Object(obj));
     }
-    let resources = app.resources(!app.live, false, mcp_doc.as_ref())?;
-    let host = Host::builder(finder.clone())
-        .with_plugins(app.approved.set.clone())
+    let mut resources = app.host.resources().clone();
+    if app.live
+        && let Some(doc) = mcp_doc
+    {
+        resources.set("runvil/mcp", move || Some(doc.clone()))?;
+    }
+    let host = Host::from_plugins(app.approved.set.clone())
+        .with_prompts(finder.clone())
         .with_resources(resources)
         .build_selected(&plugins)?;
     let mut models = app.defaults();
@@ -917,7 +894,6 @@ fn open(app: &Arc<Application>, dir: &Path) -> Result<Workspace, Error> {
         info,
         host,
         application: app.clone(),
-        mcp_doc,
         finder,
         roles: config.models,
     })))
@@ -1019,6 +995,53 @@ impl runvil_harness::harness::LiveServices for Offline {
 mod tests {
     use super::*;
     use crate::RunOutcome;
+
+    #[test]
+    fn workspace_inherits_readers_but_offline_attachments_start_restricted() {
+        // Supply synthetic live readers without consulting machine credentials.
+        let mut app = install(
+            ModelOptions::default(),
+            PluginOptions {
+                no_default: true,
+                ..Default::default()
+            },
+            Startup::Offline,
+            None,
+        )
+        .unwrap();
+        app.live = true;
+        app.mcp_base = Some(json!({}));
+        let mut defaults = app.host.resources().clone();
+        defaults
+            .provide("vendor/private", || Some(json!(1)))
+            .unwrap();
+        defaults.provide("runvil/mcp", || Some(json!({}))).unwrap();
+        app.host = Host::from_plugins(app.approved.set.clone())
+            .with_resources(defaults)
+            .build();
+        let app = Arc::new(app);
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("test.md"),
+            "---\nrunvil: 0\nname: test\ndescription: Test\n---\n\n## Run\n\nHello\n",
+        )
+        .unwrap();
+        let workspace = open(&app, dir.path()).unwrap();
+        let live = workspace.execution_host(false).unwrap();
+        let mut inherited = live.resources().clone();
+        assert!(inherited.remove("vendor/private"));
+        assert!(inherited.remove("runvil/mcp"));
+        for host in [
+            app.execution_host(true).unwrap(),
+            workspace.execution_host(true).unwrap(),
+        ] {
+            assert!(!Arc::ptr_eq(&host, &live));
+            let mut restricted = host.resources().clone();
+            assert!(restricted.remove("runvil/rag"));
+            assert!(!restricted.remove("vendor/private"));
+            assert!(!restricted.remove("runvil/mcp"));
+        }
+    }
 
     #[test]
     fn grants_validate_both_lists_and_normalize_write_access() {

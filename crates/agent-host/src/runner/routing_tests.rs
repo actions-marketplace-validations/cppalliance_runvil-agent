@@ -2,7 +2,7 @@
 
 use std::process::Command;
 
-use runvil_journal::ForkPoint;
+use runvil_harness_journal::ForkPoint;
 use runvil_types::{InferenceBroker as _, ModelRole};
 use tempfile::TempDir;
 
@@ -208,7 +208,8 @@ fn fresh_runs_require_a_direct_selection_only_when_live() {
     let fast = &selection.role_models[&ModelRole::Fast];
     assert_eq!((fast.server(), fast.name()), ("unsloth", "quick"));
     let (roles, _) = broker::local_models(&options, None, &options.role_models).unwrap();
-    assert_eq!(roles[&ModelRole::Default].id(), fast);
+    assert_eq!(roles.role_models, selection.role_models);
+    assert_eq!(roles.selected_model, selection.selected_model);
 
     options.offline = true;
     options.brave_key = Some("ignored-key".into());
@@ -332,9 +333,20 @@ async fn replay_and_fresh_runs_share_workspace_and_request_precedence() {
             )
             .unwrap();
             assert_eq!(catalog, broker.local_catalog());
-            assert_eq!(roles[&ModelRole::Default].id().name(), expected);
-            assert_eq!(roles[&ModelRole::Fast].id().name(), "request-fast");
-            assert_eq!(roles[&ModelRole::Strong].id().name(), "stored");
+            let live = broker.model_selection();
+            assert_eq!(roles.role_models, live.role_models);
+            assert_eq!(roles.selected_model, live.selected_model);
+            assert_eq!(
+                roles
+                    .role_models
+                    .get(&ModelRole::Default)
+                    .or(roles.selected_model.as_ref())
+                    .unwrap()
+                    .name(),
+                expected
+            );
+            assert_eq!(roles.role_models[&ModelRole::Fast].name(), "request-fast");
+            assert_eq!(roles.role_models[&ModelRole::Strong].name(), "stored");
         }
     }
 }

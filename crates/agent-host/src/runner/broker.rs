@@ -225,31 +225,14 @@ pub(super) fn prepare_broker(
     Ok(broker)
 }
 
-/// Match the Harness's default: explicit role, selected model, then first entry.
+/// Leave role and default resolution to the Harness, including partial catalogs.
 pub(super) fn local_models(
     defaults: &ModelOptions,
     raw_model: Option<&str>,
     roles: &BTreeMap<String, String>,
 ) -> Result<RunModels, Error> {
     let config = direct_config(defaults, raw_model, roles, Resolution::Local)?;
-    let (selection, catalog) = config.local_models()?;
-    let mut resolved = BTreeMap::new();
-    for (role, id) in selection.role_models {
-        if let Some(info) = catalog.get(&id) {
-            resolved.insert(role, info.clone());
-        }
-    }
-    if let Some(default) = selection
-        .selected_model
-        .as_ref()
-        .and_then(|id| catalog.get(id))
-        .or_else(|| catalog.models().first())
-    {
-        resolved
-            .entry(ModelRole::Default)
-            .or_insert_with(|| default.clone());
-    }
-    Ok((resolved, catalog))
+    config.local_models()
 }
 
 pub(super) fn parse_role_entries(
@@ -748,7 +731,7 @@ mod tests {
         }
         let slug = "runpod/a/team/model";
         let (roles, _) = local(&options, slug).unwrap();
-        let id = roles[&ModelRole::Default].id();
+        let id = roles.selected_model.as_ref().unwrap();
         assert_eq!(id.name(), "team/model");
         assert_eq!(
             live(&options, slug)

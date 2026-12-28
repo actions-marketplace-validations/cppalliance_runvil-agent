@@ -101,7 +101,9 @@ fn prefetch_is_only_authorized_at_fresh_online_startup() {
 // Only the shipped linked implementation can be reconstructed. Check its whole
 // catalog so a new mutable tool or sibling Pack fails closed until reviewed.
 pub(super) fn restores(set: &PluginSet, slot: usize) -> bool {
-    let plugin = &set.plugins()[slot];
+    let Some((_, plugin)) = set.plugin_slots().find(|(index, _)| *index == slot) else {
+        return false;
+    };
     if !matches!(plugin.source(), PluginSource::Linked)
         || plugin.name() != "rag"
         || plugin.packs().len() != 1

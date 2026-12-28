@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use agent_host::InspectReport;
-use runvil_journal::{CallUsage, RunUsageReport, TokenTotals};
+use runvil_harness_journal::{CallUsage, RunUsageReport, TokenTotals};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Align {

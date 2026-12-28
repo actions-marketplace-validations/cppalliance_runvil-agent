@@ -4,7 +4,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use runvil_harness::harness::RunId;
-use runvil_journal::{ForkPoint, Journal, JournalError, Launch, Session, StopCondition};
+use runvil_harness_journal::{
+    ForkPoint, Journal, JournalError, Launch, PreparedFork, Session, StopCondition,
+};
 use runvil_types::{Error, ErrorCode, ErrorFact, make_failure_error, with_fact};
 use serde_json::Value;
 
@@ -43,7 +45,7 @@ pub(super) struct ReplayPreflight {
     pub(super) journal: Journal,
     pub(super) archived: Option<PromptDiscovery>,
     agent: Value,
-    roster: Value,
+    fork: PreparedFork,
     pub(super) fallback_args: String,
     pub(super) spec: ReplaySpec,
 }
@@ -94,13 +96,12 @@ pub(super) struct OpenedSession {
 
 pub(super) struct Pinned {
     pub(super) agent: Value,
-    pub(super) roster: Value,
 }
 
 impl Pinned {
-    fn from_session(session: &Session, agent: Value, roster: Value) -> Result<Option<Self>, Error> {
+    fn from_session(session: &Session, agent: Value) -> Result<Option<Self>, Error> {
         // Prepared history can include a stop before the first record.
-        Ok(session.replay_ready()?.then_some(Self { agent, roster }))
+        Ok(session.replay_ready()?.then_some(Self { agent }))
     }
 }
 
@@ -137,71 +138,51 @@ pub(super) async fn load_replay_preflight(
             });
         }
     };
-    let parent_info = journal
-        .run_info(spec.parent_run_id)
+    let fork = journal
+        .prepare_fork(spec.parent_run_id, spec.fork_point.clone())
         .await
         .map_err(|source| HostError::Journal {
-            code: "journal.read_failed",
+            code: "journal.fork_failed",
             source: Box::new(source),
         })?;
-    let mut manifest = journal
-        .manifest(spec.parent_run_id)
-        .await
-        .map_err(|source| HostError::Journal {
-            code: "journal.read_failed",
-            source: Box::new(source),
-        })?
-        .unwrap_or_default();
+    let parent_info = fork.parent();
     let archived = if replacement {
         None
     } else {
-        Some(
-            archived_prompts(&mut manifest).map_err(|error| HostError::Parse {
-                error: Box::new(error),
-                notes: Vec::new(),
-                extra_facts: Vec::new(),
-            })?,
-        )
+        Some(archived_prompts(&fork).map_err(|error| HostError::Parse {
+            error: Box::new(error),
+            notes: Vec::new(),
+            extra_facts: Vec::new(),
+        })?)
     };
-    let agent = if manifest["version"] == 1 && manifest["ready"] == true {
-        manifest["agent"].take()
-    } else {
-        Value::Null
-    };
+    let agent = fork.metadata().cloned().unwrap_or_default();
     let playback = !replacement
         && spec.fork_point == ForkPoint::PauseOrEnd
         && matches!(
             parent_info.status,
-            runvil_journal::RunStatus::Completed
-                | runvil_journal::RunStatus::Failed
-                | runvil_journal::RunStatus::Canceled
+            runvil_harness_journal::RunStatus::Completed
+                | runvil_harness_journal::RunStatus::Failed
+                | runvil_harness_journal::RunStatus::Canceled
         );
     Ok(ReplayPreflight {
         playback,
         journal,
         archived,
         agent,
-        roster: manifest
-            .pointer_mut("/packs/roster")
-            .map(Value::take)
-            .unwrap_or_default(),
-        fallback_args: parent_info.launch.args,
+        fallback_args: parent_info.launch.args.clone(),
+        fork,
         spec,
     })
 }
 
-fn archived_prompts(manifest: &mut Value) -> Result<PromptDiscovery, Error> {
+fn archived_prompts(fork: &PreparedFork) -> Result<PromptDiscovery, Error> {
     let invalid = || {
         Error::setup(
             "journal_sources",
             "missing or invalid archived prompt graph; supply an explicit replacement prompt for a new run",
         )
     };
-    if manifest["version"] != 1 {
-        return Err(invalid());
-    }
-    let entry = manifest["entry"].as_str().ok_or_else(invalid)?.to_owned();
-    let sources = serde_json::from_value(manifest["sources"].take()).map_err(|_| invalid())?;
+    let (entry, sources) = fork.sources().ok_or_else(invalid)?;
     AgentPromptFinder::archived(entry, sources)
 }
 
@@ -214,28 +195,15 @@ pub(super) async fn start_or_fork_session(
     stop: Option<StopCondition>,
 ) -> Result<OpenedSession, HostError> {
     if let Some(preflight) = replay {
-        let session = preflight
-            .journal
-            .fork(
-                preflight.spec.parent_run_id,
-                preflight.spec.fork_point,
-                Some(launch),
-            )
-            .await
-            .map_err(|source| HostError::Journal {
-                code: "journal.fork_failed",
-                source: Box::new(source),
-            })?;
+        let session = preflight.fork.session(Some(launch));
         if let Some(condition) = stop {
             session.set_stop_condition(condition);
         }
         let pinned =
-            Pinned::from_session(&session, preflight.agent, preflight.roster).map_err(|error| {
-                HostError::Parse {
-                    error: Box::new(error),
-                    notes: Vec::new(),
-                    extra_facts: Vec::new(),
-                }
+            Pinned::from_session(&session, preflight.agent).map_err(|error| HostError::Parse {
+                error: Box::new(error),
+                notes: Vec::new(),
+                extra_facts: Vec::new(),
             })?;
         return Ok(OpenedSession {
             journal: preflight.journal,
@@ -257,7 +225,7 @@ pub(super) async fn start_or_fork_session(
             })?
     {
         match journal
-            .abandon(
+            .abandon_if_only(
                 stale_id,
                 "abandoned unfinished run from a prior interrupted invocation",
             )
@@ -267,7 +235,6 @@ pub(super) async fn start_or_fork_session(
                 "abandoned unfinished run {} from a prior interrupted invocation",
                 stale_id.get()
             )),
-            Err(JournalError::RunEnded(_)) => {}
             Err(source) => {
                 return Err(HostError::Journal {
                     code: "journal.abandon_failed",

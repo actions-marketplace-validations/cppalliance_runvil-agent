@@ -1,10 +1,10 @@
 //! Exercise the same rendered Markdown seen by the CLI, tools and resources.
 
 use std::fs;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use runvil_harness::plugin::{Pack, PackInfo};
-use runvil_journal::{ForkPoint, StopCondition};
+use runvil_harness_journal::{ForkPoint, StopCondition};
+use runvil_plugin_sdk::{PackInfo, Plugin, PluginHost, Refusal};
 use tempfile::TempDir;
 
 use super::*;
@@ -30,6 +30,8 @@ fn aliases_share_pages_without_duplicates() {
         assert_eq!(docs(&set, aliases), expected, "{key}");
     }
     assert_eq!(docs(&set, &["help"]), docs(&set, &[]));
+    let core = runvil_harness::help(&set, &[HelpScope::Index]).unwrap();
+    assert!(docs(&set, &["index", "index"]).starts_with(&core));
     assert_eq!(
         docs(&set, &["model-card"]),
         include_str!("../../../../../docs/model-card.md")
@@ -57,8 +59,12 @@ fn aliases_share_pages_without_duplicates() {
 }
 
 #[test]
-fn practices_replays_the_saved_edit_on_both_core_builds() {
+fn practices_replays_the_saved_edit_verbatim() {
     let (set, _) = PluginSet::builder().build();
+    assert_eq!(
+        docs(&set, &["practices"]),
+        runvil_harness::help(&set, &[HelpScope::Topic("practices")]).unwrap()
+    );
     for topic in ["practices", "all"] {
         let page = docs(&set, &[topic]);
         assert!(page.contains("runvil replay 1 digest.md --until-after Summarize"));
@@ -104,16 +110,27 @@ fn mixed_topics_validate_misses_before_rendering() {
 
 #[test]
 fn exact_pack_and_tool_names_win_and_core_keeps_deduplicating() {
+    static ATTACHED: AtomicBool = AtomicBool::new(false);
+    struct Replay;
+    impl Plugin for Replay {
+        const NAME: &'static str = "vendor";
+        const VERSION: &'static str = "1";
+        const PACKS: &'static [PackInfo] =
+            &[PackInfo::new("vendor/replay").help("Custom replay Pack")];
+
+        fn load(_: &str) -> Result<Self, Refusal> {
+            Ok(Self)
+        }
+
+        fn attach_host(&self, _: &str) -> Result<Option<Box<dyn PluginHost>>, Refusal> {
+            ATTACHED.store(true, Ordering::Relaxed);
+            Err(Refusal::new("help must stay cold"))
+        }
+    }
+
     let (set, _) = PluginSet::builder()
         .with_plugin(runvil_plugin_sdk::entry::<std_plugin::Std>)
-        .with_rust_plugin(|registry| {
-            registry.insert(
-                PackInfo::new("vendor/replay").help("Custom replay Pack"),
-                |_: &runvil_types::PackId| -> Result<Arc<dyn Pack>, _> {
-                    panic!("rendering help must not attach the vendor Pack")
-                },
-            )
-        })
+        .with_plugin(runvil_plugin_sdk::entry::<Replay>)
         .build();
     let pack = docs(&set, &["replay"]);
     assert!(pack.contains("Custom replay Pack"));
@@ -139,6 +156,48 @@ fn exact_pack_and_tool_names_win_and_core_keeps_deduplicating() {
         ),
         docs(&set, &["vendor/replay", "engine", "std", "runvil_replay"])
     );
+    assert!(!ATTACHED.load(Ordering::Relaxed));
+}
+
+#[test]
+fn slash_alias_checks_the_full_tool_name_and_propagates_catalog_errors() {
+    struct Alias<const BROKEN: bool>;
+    impl<const BROKEN: bool> Plugin for Alias<BROKEN> {
+        const NAME: &'static str = "alias";
+        const VERSION: &'static str = "1";
+        const PACKS: &'static [PackInfo] = &[PackInfo::new("vendor/runvil")];
+
+        fn load(_: &str) -> Result<Self, Refusal> {
+            Ok(Self)
+        }
+
+        fn tools(&self, _: &str) -> Vec<runvil_plugin_sdk::ToolInfo> {
+            // The SDK rejects multi-segment names in a static catalog.
+            let name = if BROKEN { "nested/cli" } else { "cli" };
+            vec![runvil_plugin_sdk::ToolInfo::new(
+                name,
+                "Vendor tool",
+                serde_json::json!({"type":"object"}),
+            )]
+        }
+    }
+    let (set, _) = PluginSet::builder()
+        .with_plugin(runvil_plugin_sdk::entry::<Alias<false>>)
+        .build();
+    let page = docs(&set, &["runvil/cli", "runvil/cli"]);
+    assert_eq!(
+        page,
+        runvil_harness::help(&set, &[HelpScope::Topic("runvil/cli")]).unwrap()
+    );
+    assert!(page.contains("Vendor tool"));
+    let nested = render(&set, &["runvil/nested/cli".into()]).unwrap_err();
+    assert_eq!(nested.facts[&ErrorFact::Name], "runvil/nested/cli");
+    assert_ne!(docs(&set, &["runvil/cli"]), docs(&set, &["agent/cli"]));
+    let (broken, _) = PluginSet::builder()
+        .with_plugin(runvil_plugin_sdk::entry::<Alias<true>>)
+        .build();
+    let error = render(&broken, &["runvil/cli".into()]).unwrap_err();
+    assert_eq!(error, broken.pack_catalog("runvil").unwrap_err());
 }
 
 #[test]

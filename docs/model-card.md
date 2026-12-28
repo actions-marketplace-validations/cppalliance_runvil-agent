@@ -40,6 +40,8 @@ Try `runvil doc replay` or `runvil_doc({"topics":["replay"]})` to pause and edit
 
 Use `runvil step 1` for one section or `runvil step 1 --effect` for one effect. For a named stop use `runvil continue 1 --stop-before Greet`.
 
+Inspect interrupted runs before starting fresh in the same journal. Agent marks a sole unfinished run failed and refuses automatic cleanup when several remain.
+
 For syntax request `engine/language`, for a directory `workspaces`, for a lost reply `jobs`.
 
 Daemon calls resolve relative file paths against `workdir` and keep workspace prompt names unchanged. Local daemon transport errors exit 1. If a submission loses its reply, look up its saved retry key before repeating work.

@@ -14,8 +14,8 @@ use agent_host::{
 use clap::error::ErrorKind;
 use clap::{Args, Command, CommandFactory, FromArgMatches, Parser, Subcommand};
 use runvil_harness::harness::RunId;
+use runvil_harness_journal::{ForkPoint, StopCondition};
 use runvil_host::client::RateLimit;
-use runvil_journal::{ForkPoint, StopCondition};
 use runvil_types::ErrorCode;
 use serde_json::{Map, Value};
 

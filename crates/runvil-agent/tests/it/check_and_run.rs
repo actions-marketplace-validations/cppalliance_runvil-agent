@@ -230,6 +230,11 @@ fn check_prompt_versions_match_offline_for_entry_and_all_links() {
             assert_eq!(check["facts"]["path"], "note.md");
             assert!(check["prose"].as_str().unwrap().contains("note.md"));
             assert!(check["fix"].as_str().unwrap().contains("runvil: 0"));
+            assert!(check["facts"].get("installed_packs").is_none());
+            if !version.is_empty() {
+                assert_eq!(check["line"], 4);
+                assert_eq!(offline["line"], 4);
+            }
             for field in ["code", "message", "fix"] {
                 assert_eq!(check[field], offline[field]);
             }
@@ -322,7 +327,7 @@ fn check_and_run_multi_file_includes_and_missing_include_diagnostic() {
     assert_eq!(String::from_utf8(ok_check.stdout).unwrap(), "");
     assert_eq!(
         String::from_utf8(ok_check.stderr).unwrap().trim(),
-        "ok: main.md (1 included prompt, 6 plugins loaded)"
+        "ok: main.md (1 included prompt, 7 plugins loaded)"
     );
 
     let ok_run = bin()

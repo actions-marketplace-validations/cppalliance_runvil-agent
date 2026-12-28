@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use agent_host::{InspectReport, Redactor};
-use runvil_journal::{RunInfo, RunUsageReport, TokenTotals};
+use runvil_harness_journal::{RunInfo, RunUsageReport, TokenTotals};
 use runvil_types::InferenceMetrics;
 use serde_json::Value;
 

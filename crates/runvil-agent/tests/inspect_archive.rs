@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use agent_host::{InspectKind, InspectQuery, Redactor, inspect_run_json, list_runs_json};
 use runvil_harness::harness::{Record, RecordKind, RunId};
-use runvil_journal::{Journal, StoredRecord};
+use runvil_harness_journal::{Journal, StoredRecord};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 

@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use runvil_harness::{HelpScope, PluginSet};
+use runvil_harness::{HelpScope, PluginSet, plugin::PackDescriptor};
 use runvil_types::{Error, ErrorCode, ErrorFact, with_fact};
 use serde_json::Value;
 
@@ -184,36 +184,40 @@ fn agent_topic(raw: &str) -> Option<&'static str> {
         .map(|op| op.name)
 }
 
-fn resolve(set: &PluginSet, raw: &str) -> Option<&'static str> {
+fn resolve(set: &PluginSet, raw: &str) -> Result<Option<&'static str>, Error> {
     if let Some(topic) = raw.strip_prefix("agent/") {
-        return agent_topic(topic);
+        return Ok(agent_topic(topic));
     }
-    let topic = agent_topic(raw)?;
-    // Core owns every exact Pack name, including a vendor's short name.
-    for pack in set.packs() {
-        let fqn = pack.fqn.as_ref();
-        let id = fqn.split_once('/').map_or(fqn, |(_, id)| id);
-        if raw == fqn || raw == id {
-            return None;
-        }
-        // A slash alias (runvil/cli) can also be a real tool ID.
-        if raw.split_once('/').is_some_and(|(prefix, _)| prefix == id)
-            && !matches!(runvil_harness::help(set, &[HelpScope::from(raw)]), Err(e) if e.code == ErrorCode::InvalidValue)
-        {
-            return None;
-        }
+    let Some(topic) = agent_topic(raw) else {
+        return Ok(None);
+    };
+    // Leave reserved scopes and exact Pack names to Core. A slash alias
+    // can also name a tool, including one with a multi-segment name.
+    if !matches!(HelpScope::from(raw), HelpScope::Topic(_)) || set.pack(raw).is_some() {
+        return Ok(None);
     }
-    Some(topic)
+    if let Some((pack, name)) = raw.split_once('/')
+        && let Some(id) = set.pack(pack).and_then(PackDescriptor::pack_id)
+        && set
+            .pack_catalog(id.as_str())?
+            .tools
+            .iter()
+            .any(|tool| tool.name == name)
+    {
+        return Ok(None);
+    }
+    Ok(Some(topic))
 }
 
 pub(super) fn render(set: &PluginSet, topics: &[String]) -> Result<String, Error> {
     let mut scopes = Vec::new();
     let mut pages = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     if topics.is_empty() {
         scopes.push(HelpScope::Index);
     }
-    for raw in topics {
-        match resolve(set, raw) {
+    for raw in topics.iter().filter(|raw| seen.insert(raw.as_str())) {
+        match resolve(set, raw)? {
             None => scopes.push(HelpScope::from(raw.as_str())),
             Some("index") => scopes.push(HelpScope::Index),
             Some(page) if !pages.contains(&page) => pages.push(page),
@@ -229,22 +233,10 @@ pub(super) fn render(set: &PluginSet, topics: &[String]) -> Result<String, Error
         runvil_harness::help(set, &scopes).map_err(help_error)?
     };
     if scopes.contains(&HelpScope::Index) {
-        let heading = "# Runvil Help Index\n";
-        if let Some(start) = out.find(heading) {
-            out.insert_str(start + heading.len(), &index());
-        }
+        out.push_str("\n## Agent commands\n");
+        out.push_str(&index());
     }
     let all = scopes.contains(&HelpScope::All);
-    // Remove when the pinned Core includes the edited digest example.
-    // Format has not been entered at this pause, and omitting the path
-    // replays the archive instead of the file the reader just edited.
-    if all || scopes.contains(&HelpScope::Topic("practices")) {
-        out = out.replacen(
-            "# Edit Format, then reuse the recorded responses.\nrunvil replay 1 --until-before Format",
-            "# Edit Format in digest.md, then reuse the recorded summaries.\nrunvil replay 1 digest.md --until-after Summarize",
-            1,
-        );
-    }
     if all {
         pages.clear();
         pages.extend(GUIDES.iter().map(|&(name, _)| name));

@@ -5,9 +5,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use runvil_harness::event::Event;
-use runvil_harness::harness::{Record, RecordKind, RunId, RunMeta, RunRecorder, StopAt};
-use runvil_journal::RecordObserver;
-use runvil_types::{BoxFuture, Error};
+use runvil_harness::harness::{Record, RecordKind, RecordObserver, RunId, RunMeta, StopAt};
+use runvil_types::Error;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::{Notify, watch};
@@ -355,69 +354,7 @@ fn format_summary_line(snap: &ProgressSnapshot) -> String {
     )
 }
 
-/// [`RunRecorder`] decorator forwarding records to an inner recorder and
-/// updating [`RunProgress`] live.
-pub(crate) struct ProgressRecorder {
-    inner: Arc<dyn RunRecorder>,
-    progress: RunProgress,
-    redactor: Redactor,
-}
-
-impl fmt::Debug for ProgressRecorder {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ProgressRecorder").finish_non_exhaustive()
-    }
-}
-
-impl ProgressRecorder {
-    pub(crate) fn new(
-        inner: Arc<dyn RunRecorder>,
-        progress: RunProgress,
-        redactor: Redactor,
-    ) -> Self {
-        Self {
-            inner,
-            progress,
-            redactor,
-        }
-    }
-}
-
-impl RunRecorder for ProgressRecorder {
-    fn begin_run(&self, meta: RunMeta) -> BoxFuture<'_, Result<RunId, Error>> {
-        self.progress.note("run started");
-        self.inner.begin_run(meta)
-    }
-
-    fn append(&self, run: RunId, record: Record) -> BoxFuture<'_, Result<(), Error>> {
-        self.progress.observe_record(&record, &self.redactor);
-        self.inner.append(run, record)
-    }
-
-    fn append_event<'a>(
-        &'a self,
-        run: RunId,
-        record: Record,
-        event: &'a Event,
-    ) -> BoxFuture<'a, Result<(), Error>> {
-        self.progress.observe_record(&record, &self.redactor);
-        self.inner.append_event(run, record, event)
-    }
-
-    fn record_stop(&self, run: RunId, stop: StopAt) -> BoxFuture<'_, Result<(), Error>> {
-        self.inner.record_stop(run, stop)
-    }
-
-    fn end_run(
-        &self,
-        run: RunId,
-        result: Result<String, Error>,
-    ) -> BoxFuture<'_, Result<(), Error>> {
-        self.inner.end_run(run, result)
-    }
-}
-
-/// [`RecordObserver`] fanning out journal events to an optional secondary
+/// [`RecordObserver`] fanning out accepted events to an optional secondary
 /// observer (e.g. `TraceRecorder`) and a [`RunProgress`] handle.
 pub(crate) struct ProgressObserver {
     secondary: Option<Arc<dyn RecordObserver>>,
@@ -460,6 +397,12 @@ impl RecordObserver for ProgressObserver {
         }
         if let Some(ref obs) = self.secondary {
             obs.on_record(run, seq, record, event, replayed);
+        }
+    }
+
+    fn on_stop(&self, run: RunId, stop: StopAt) {
+        if let Some(obs) = &self.secondary {
+            obs.on_stop(run, stop);
         }
     }
 

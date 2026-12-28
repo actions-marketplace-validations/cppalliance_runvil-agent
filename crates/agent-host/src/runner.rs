@@ -21,13 +21,11 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use runvil_harness::harness::{RunId, RunRecorder};
+use runvil_harness::harness::{RecordObserver, RunId};
 use runvil_harness::vfs::{RealBackend, VfsRef};
 use runvil_harness::{Harness, Host, Prompt, RunControl, RunReport, RunSetup};
+use runvil_harness_journal::{BreakpointHit, Journal, JournalError, Launch, Session, TokenTotals};
 use runvil_host::client::{Broker, BrokerPool};
-use runvil_journal::{
-    BreakpointHit, Journal, JournalError, Launch, RecordObserver, Session, TokenTotals,
-};
 use runvil_types::{Error, ErrorCode, ErrorFact, make_failure_error, with_fact};
 use serde_json::Value;
 
@@ -35,11 +33,11 @@ use crate::args::{self, InputSource, OmittedArgsPolicy};
 use crate::plugins::{
     DiscoveredPlugins, PluginOptions, PluginSearchConfig, default_user_plugin_dir, discover_plugins,
 };
-use crate::progress::{ProgressObserver, ProgressRecorder, RunCancel, RunProgress};
+use crate::progress::{ProgressObserver, RunCancel, RunProgress};
 use crate::prompts::{AgentPromptFinder, PromptDiscovery};
 use crate::redact::Redactor;
 use crate::sys;
-use crate::trace::{NoopRecorder, TraceRecorder, TraceRunHeader, TraceTarget};
+use crate::trace::{TraceRecorder, TraceRunHeader, TraceTarget};
 
 pub use self::broker::ModelOptions;
 pub use self::journal::{
@@ -448,7 +446,7 @@ struct JournalState {
     session: Option<Session>,
     pinned: Option<journal::Pinned>,
     abandon_pending: bool,
-    pre_resolved_args: Option<String>,
+    prepared: Option<(Arc<Prompt>, String)>,
     _path_guard: Option<JournalPathGuard>,
 }
 
@@ -646,8 +644,11 @@ async fn execute_with_hooks(
     hooks: SharedHooks,
 ) -> Result<RunOutcome, HostFailure> {
     let (host, env) = prepare_host_and_env(request, hooks).await?;
-    let (result, drop_mode) = execute_with_host(&host, env).await;
-    drop_host(host, drop_mode).await;
+    let mut guard = ExecutionHost(None);
+    let (result, drop_mode) = execute_with_host(guard.0.insert(host), env).await;
+    if let Some(task) = plugin_sets::retire(guard.0.take()) {
+        wait_for_release(task, drop_mode).await;
+    }
     result
 }
 
@@ -892,17 +893,25 @@ async fn assemble_host(
     ))
 }
 
-async fn drop_host(host: Arc<Host>, mode: HostDropMode) {
+// Aborting the execution future skips the normal wait, but the last Host
+// reference must still be released off the async worker.
+struct ExecutionHost(Option<Arc<Host>>);
+
+impl Drop for ExecutionHost {
+    fn drop(&mut self) {
+        if let Some(host) = self.0.take() {
+            drop(plugin_sets::retire(host));
+        }
+    }
+}
+
+async fn wait_for_release(task: tokio::task::JoinHandle<()>, mode: HostDropMode) {
     match mode {
         HostDropMode::WaitGracefully => {
-            let _ = tokio::task::spawn_blocking(move || drop(host)).await;
+            let _ = task.await;
         }
         HostDropMode::BoundedTimeout => {
-            let _ = tokio::time::timeout(
-                DROP_GRACE_WINDOW,
-                tokio::task::spawn_blocking(move || drop(host)),
-            )
-            .await;
+            let _ = tokio::time::timeout(DROP_GRACE_WINDOW, task).await;
         }
     }
 }
@@ -987,21 +996,25 @@ async fn prepare_journal_state(
 
     let finder = Arc::clone(&discovery.finder);
     let entry_name = discovery.entry_name.clone();
-    let pre_parsed = tokio::task::spawn_blocking(move || Prompt::parse(&*finder, &entry_name))
-        .await
-        .map_err(|join_err| HostError::Runtime {
-            error: Box::new(with_fact(
-                make_failure_error(
-                    ErrorCode::Internal,
-                    format!("prompt parse task failed: {join_err}"),
-                ),
-                ErrorFact::Reason,
-                "host_parse",
-            )),
-            notes: Vec::new(),
-            extra_facts: Vec::new(),
-        })?
-        .map_err(|error| enrich_parse_error(error, discovery, &[], &[]))?;
+    let pre_parsed = tokio::task::spawn_blocking(move || {
+        let prompt = Prompt::parse(&*finder, &entry_name)?;
+        prompt.check_version()?;
+        Ok(Arc::new(prompt))
+    })
+    .await
+    .map_err(|join_err| HostError::Runtime {
+        error: Box::new(with_fact(
+            make_failure_error(
+                ErrorCode::Internal,
+                format!("prompt parse task failed: {join_err}"),
+            ),
+            ErrorFact::Reason,
+            "host_parse",
+        )),
+        notes: Vec::new(),
+        extra_facts: Vec::new(),
+    })?
+    .map_err(|error| enrich_parse_error(error, discovery, &[], &[]))?;
 
     let resolved_args = resolve_run_args(
         &pre_parsed,
@@ -1047,7 +1060,7 @@ async fn prepare_journal_state(
             session: Some(opened.session),
             pinned: opened.pinned,
             abandon_pending: false,
-            pre_resolved_args: Some(resolved_args),
+            prepared: Some((pre_parsed, resolved_args)),
             _path_guard: path_guard,
         },
         opened.warnings,
@@ -1072,28 +1085,11 @@ async fn execute_with_host(
         )
     };
 
-    let parsed = match parse_with_host(host, &env.assets).await {
-        Ok(prompt) => prompt,
+    let (parsed, args_json) = match prepare_prompt(host, &mut env).await {
+        Ok(pair) => pair,
         Err(kind) => return fail(kind, env.redactor),
     };
-
-    if env.request.check
-        && let Err(error) = check_prompt_versions(&parsed)
-    {
-        let kind = enrich_parse_error(error, &env.assets.discovery, &[], &[]);
-        return fail(kind, env.redactor);
-    }
-
     let included_prompts = parsed.linked().count();
-    let args_json = match resolve_or_take_args(
-        &env.request,
-        &parsed,
-        &mut env.jstate,
-        &env.assets.discovery,
-    ) {
-        Ok(json) => json,
-        Err(kind) => return fail(kind, env.redactor),
-    };
 
     if env.request.check {
         return (
@@ -1116,40 +1112,24 @@ async fn execute_with_host(
     drive_and_finalize(host, parsed, setup, recorder, env).await
 }
 
-/// Mirror the Engine's start check without stepping a run. `linked()` already
-/// covers the transitive closure in the order the Engine checks it.
-fn check_prompt_versions(root: &Prompt) -> Result<(), Error> {
-    for prompt in std::iter::once(root).chain(root.linked().map(Arc::as_ref)) {
-        let frontmatter = prompt.frontmatter();
-        let (code, message, advice) = match frontmatter.runvil() {
-            Some(0) => continue,
-            Some(version) => (
-                ErrorCode::UnsupportedVersion,
-                format!("unsupported runvil version: {version} (this build supports major 0)"),
-                ErrorCode::UnsupportedVersion.prose(),
-            ),
-            None => (
-                ErrorCode::StructureInvalid,
-                String::from("not a runvil prompt: no runvil version"),
-                "Add `runvil: 0` to the frontmatter.",
-            ),
-        };
-        // The public Prompt API exposes the file but no frontmatter key spans.
-        let prose = format!("{}: {message}. {advice}", prompt.file());
-        let error = with_fact(
-            Error::new(code, message, prose),
-            ErrorFact::Name,
-            frontmatter.name(),
-        );
-        return Err(with_fact(error, ErrorFact::Path, prompt.file()));
-    }
-    Ok(())
-}
-
-async fn parse_with_host(
+async fn prepare_prompt(
     host: &Arc<Host>,
-    assets: &PreparedAssets,
-) -> Result<Arc<Prompt>, HostError> {
+    env: &mut ExecEnv,
+) -> Result<(Arc<Prompt>, String), HostError> {
+    let assets = &env.assets;
+    let diagnostic = |error| {
+        enrich_parse_error(
+            error,
+            &assets.discovery,
+            &assets.searched_plugin_dirs,
+            &collect_pack_fqns(host),
+        )
+    };
+    // A recording must execute the exact graph used to validate its launch arguments.
+    if let Some((prompt, args)) = env.jstate.prepared.take() {
+        host.check_prompt(&prompt).map_err(diagnostic)?;
+        return Ok((prompt, args));
+    }
     let parse_host = Arc::clone(host);
     let parse_name = assets.discovery.entry_name.clone();
     let finder = Arc::clone(&assets.discovery.finder);
@@ -1168,33 +1148,15 @@ async fn parse_with_host(
                 notes: Vec::new(),
                 extra_facts: Vec::new(),
             })?;
-    parsed_result.map_err(|error| {
-        let installed_packs = collect_pack_fqns(host);
-        enrich_parse_error(
-            error,
-            &assets.discovery,
-            &assets.searched_plugin_dirs,
-            &installed_packs,
-        )
-    })
-}
-
-fn resolve_or_take_args(
-    request: &RunRequest,
-    parsed: &Prompt,
-    jstate: &mut JournalState,
-    discovery: &PromptDiscovery,
-) -> Result<String, HostError> {
-    if let Some(resolved) = jstate.pre_resolved_args.take() {
-        return Ok(resolved);
-    }
-    let policy = if request.check {
+    let parsed = parsed_result.map_err(diagnostic)?;
+    let policy = if env.request.check {
         OmittedArgsPolicy::AllowEmpty
     } else {
         OmittedArgsPolicy::Validate
     };
-    resolve_run_args(parsed, request.input.as_ref(), None, policy)
-        .map_err(|error| enrich_parse_error(error, discovery, &[], &[]))
+    let args =
+        resolve_run_args(&parsed, env.request.input.as_ref(), None, policy).map_err(diagnostic)?;
+    Ok((parsed, args))
 }
 
 fn run_resources_override(
@@ -1271,37 +1233,21 @@ async fn build_run_setup(
         extra_facts: Vec::new(),
     })?;
 
-    if let Some(ref session) = env.jstate.session {
-        let trace_obs = trace_recorder
-            .as_ref()
-            .map(|rec| Arc::clone(rec) as Arc<dyn RecordObserver>);
-        if let Some(ref prog) = env.hooks.progress {
-            session.set_observer(Arc::new(ProgressObserver::new(
-                trace_obs,
-                prog.clone(),
-                env.redactor.clone(),
-            )));
-        } else if let Some(obs) = trace_obs {
-            session.set_observer(obs);
-        }
-    }
-    let recorder = || -> Arc<dyn RunRecorder> {
-        let base_recorder: Arc<dyn RunRecorder> = match &trace_recorder {
-            Some(recorder) => Arc::clone(recorder) as Arc<dyn RunRecorder>,
-            None => Arc::new(NoopRecorder::new()),
-        };
-        match &env.hooks.progress {
-            Some(prog) => Arc::new(ProgressRecorder::new(
-                base_recorder,
-                prog.clone(),
-                env.redactor.clone(),
-            )),
-            None => base_recorder,
-        }
-    };
     let setup = routing
-        .setup(env.jstate.session.as_ref(), recorder, args_json)
+        .setup(env.jstate.session.as_ref(), args_json)
         .map_err(|error| enrich_parse_error(error, &env.assets.discovery, &[], &[]))?;
+    let trace = trace_recorder
+        .as_ref()
+        .map(|rec| rec.clone() as Arc<dyn RecordObserver>);
+    let setup = match (&env.hooks.progress, trace) {
+        (Some(progress), trace) => setup.observe(Arc::new(ProgressObserver::new(
+            trace,
+            progress.clone(),
+            env.redactor.clone(),
+        ))),
+        (None, Some(trace)) => setup.observe(trace),
+        (None, None) => setup,
+    };
     let setup = if env.request.model.offline
         && env.jstate.pinned.is_none()
         && env.hooks.runtime.application.is_some()
@@ -1310,7 +1256,10 @@ async fn build_run_setup(
     } else {
         setup
     };
-    let setup = setup.vfs(vfs);
+    let setup = match vfs {
+        Some(files) => setup.vfs(files),
+        None => setup,
+    };
     let setup = if let Some(progress) = env.hooks.progress.clone() {
         let redactor = env.redactor.clone();
         setup.tool_output(move |id, text| progress.tool_output(id.get(), text, &redactor))
@@ -1355,8 +1304,10 @@ async fn drive_and_finalize(
     let report = match report_result {
         Ok(report) => report,
         Err(error) => {
-            let reason = env.redactor.redact_str(&error.message);
-            env.jstate.abandon(&reason).await;
+            if recording_interrupted(&error) {
+                let reason = env.redactor.redact_str(&error.message);
+                env.jstate.abandon(&reason).await;
+            }
             let kind = enrich_runtime_error(error, host, &env.assets);
             return (
                 Err(
@@ -1376,6 +1327,10 @@ async fn drive_and_finalize(
         HostFailure::new(kind, env.redactor, prompt_display, offline).with_recording(&env.jstate)
     });
     (mapped, HostDropMode::WaitGracefully)
+}
+
+fn recording_interrupted(error: &Error) -> bool {
+    error.code == ErrorCode::RecorderFailed && error.facts.contains_key(&ErrorFact::Run)
 }
 
 async fn handle_cancel<F>(
@@ -1408,7 +1363,7 @@ where
             format!("run canceled by {signal}"),
         ),
     };
-    if !matches!(grace, Ok(Ok(_))) {
+    if grace.is_err() || matches!(&grace, Ok(Err(error)) if recording_interrupted(error)) {
         env.jstate.abandon(&abandon_msg).await;
     }
     let drop_mode = if grace.is_ok() {
@@ -1614,6 +1569,11 @@ fn enrich_parse_error(
     searched_plugin_dirs: &[PathBuf],
     installed_packs: &[String],
 ) -> HostError {
+    if error.code == ErrorCode::UnsupportedVersion
+        && let Some(at) = &error.at
+    {
+        error.facts.insert(ErrorFact::Path, at.file.clone().into());
+    }
     let prompt_paths = discovery.finder.to_prompt_paths();
     resolve_error_file_in_place(&mut error, &prompt_paths);
 
@@ -1680,7 +1640,7 @@ fn append_pack_notes(
     let show = !installed_packs.is_empty()
         && ((error.code == ErrorCode::RequirementsUnmet
             && error.facts.get(&ErrorFact::Reason).and_then(Value::as_str)
-                != Some("model_absent"))
+                == Some("packs_unavailable"))
             || error.code == ErrorCode::UnboundTool);
     if !show {
         return;
@@ -1735,10 +1695,7 @@ fn collect_pack_fqns(host: &Host) -> Vec<String> {
     host.packs().map(|pack| pack.fqn.to_string()).collect()
 }
 
-fn build_vfs(workdir: Option<&Path>) -> Result<VfsRef, Error> {
-    let Some(workdir) = workdir else {
-        return Ok(VfsRef::default());
-    };
+fn build_vfs(workdir: &Path) -> Result<VfsRef, Error> {
     let backend = RealBackend::rooted(workdir).map_err(|vfs_err| {
         let err = make_failure_error(
             ErrorCode::InvalidPath,
@@ -1800,11 +1757,56 @@ where
 mod tests {
     use std::fs;
 
-    use runvil_journal::{ForkPoint, StopCondition};
+    use runvil_harness_journal::{ForkPoint, StopCondition};
     use serde_json::json;
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn pack_notes_require_a_positive_reason() {
+        for reason in [
+            None,
+            Some("model_absent"),
+            Some("model_requirements"),
+            Some("user_required"),
+            Some("packs_unavailable"),
+        ] {
+            let mut error = Error::specific(ErrorCode::RequirementsUnmet, "refused");
+            if let Some(reason) = reason {
+                error.facts.insert(ErrorFact::Reason, reason.into());
+            }
+            let mut facts = Vec::new();
+            let mut notes = Vec::new();
+            append_pack_notes(&error, &[], &["acme/demo".into()], &mut notes, &mut facts);
+            assert_eq!(!facts.is_empty(), reason == Some("packs_unavailable"));
+            assert_eq!(!notes.is_empty(), reason == Some("packs_unavailable"));
+        }
+    }
+
+    #[tokio::test]
+    async fn journal_uses_the_graph_that_validated_its_arguments() {
+        let dir = TempDir::new().unwrap();
+        let prompt = dir.path().join("test.md");
+        fs::write(
+            &prompt,
+            "---\nname: test\ndescription: Test\nrunvil: 0\n---\n",
+        )
+        .unwrap();
+        let mut request = test_request(prompt.clone());
+        request.model.offline = true;
+        request.journal.journal = Some(dir.path().join("test.db"));
+        let hooks = SharedHooks {
+            runtime: SharedRuntime::new(),
+            cancel: None,
+            progress: None,
+        };
+        let (host, mut env) = prepare_host_and_env(request, hooks).await.unwrap();
+        let original = Arc::clone(&env.jstate.prepared.as_ref().unwrap().0);
+        fs::write(&prompt, "changed after argument validation").unwrap();
+        let (parsed, _) = prepare_prompt(&host, &mut env).await.unwrap();
+        assert!(Arc::ptr_eq(&original, &parsed));
+    }
 
     #[tokio::test]
     async fn unbound_runtime_tool_keeps_structured_plugin_facts() {
@@ -1863,7 +1865,7 @@ mod tests {
             RunOutcome::CheckPassed {
                 prompt_name: String::from("diligence.md"),
                 included_prompts: 0,
-                plugins_loaded: 5,
+                plugins_loaded: 6,
                 warnings: Vec::new(),
             }
         );
@@ -2324,7 +2326,9 @@ mod tests {
         };
         let metadata = async |run| {
             let journal = Journal::open_existing(&path).await.unwrap().unwrap();
-            journal.manifest(run).await.unwrap().unwrap()["agent"].clone()
+            let manifest = journal.manifest(run).await.unwrap().unwrap();
+            assert_eq!(manifest["config"]["vfs"], "memory");
+            manifest["agent"].clone()
         };
         let parent = metadata(id).await;
         for text in [
@@ -2622,6 +2626,13 @@ mod tests {
         else {
             panic!("expected a recorded search");
         };
+        {
+            let journal = Journal::open_existing(&path).await.unwrap().unwrap();
+            assert_eq!(
+                journal.manifest(id).await.unwrap().unwrap()["config"]["vfs"],
+                "external"
+            );
+        }
         let snap = progress.snapshot();
         assert_eq!(snap.tool_calls, 1);
         assert!(

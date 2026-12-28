@@ -8,7 +8,7 @@ use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::Path;
 
-use runvil_journal::JournalError;
+use runvil_harness_journal::JournalError;
 use runvil_types::{Error, ErrorCode, ErrorFact};
 use serde_json::{Map, Value, json};
 

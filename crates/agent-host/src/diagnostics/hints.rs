@@ -477,10 +477,16 @@ fn build_runtime_fix_hint(error: &Error, offline: bool) -> String {
                 String::from(
                     "Use `runvil models` to find an available model and pass `--model <endpoint>/<model>` or bind the required role with `--role`.",
                 )
-            } else {
+            } else if reason == Some("packs_unavailable") {
                 String::from(
                     "Check `plugins.enable` in the workspace and the application Plugin list. Install missing Plugins at startup with `--plugins-dir <DIR>` or `--plugin <PATH>`, or remove unused entries from `uses:`.",
                 )
+            } else if reason == Some("user_required") {
+                String::from(
+                    "Run with an interactive user or remove `user` from `uses:` and check `tools.packs.get('user')` before waiting for input.",
+                )
+            } else {
+                String::from("Check the reported requirements against the current run settings.")
             }
         }
         ErrorCode::ArgsInvalid => String::from(
@@ -547,5 +553,30 @@ fn plugin_load_fix_hint(error: &Error) -> String {
         _ => String::from(
             "Verify the plugin path and confirm the plugin was built against the matching `runvil-plugin-api` ABI commit.",
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requirements_offer_the_matching_remedy_only() {
+        for (reason, expected) in [
+            ("packs_unavailable", "plugins.enable"),
+            ("user_required", "interactive user"),
+            ("model_absent", "runvil models"),
+            ("model_requirements", "context window"),
+            ("other", "reported requirements"),
+        ] {
+            let mut error = Error::specific(ErrorCode::RequirementsUnmet, "refused");
+            error.facts.insert(ErrorFact::Reason, reason.into());
+            let (_, _, fix) = classify_runvil(&error, Stage::Runtime, false, "test.md");
+            assert!(fix.contains(expected), "{reason}: {fix}");
+            assert_eq!(
+                fix.contains("plugins.enable"),
+                reason == "packs_unavailable"
+            );
+        }
     }
 }

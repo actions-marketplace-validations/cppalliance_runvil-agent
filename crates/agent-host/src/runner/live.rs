@@ -6,10 +6,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use runvil_harness::RunSetup;
-use runvil_harness::harness::{HostResources, LiveServices, RunModels, RunRecorder};
+use runvil_harness::harness::{DiscardRecorder, HostResources, LiveServices, RunModels};
 use runvil_harness::vfs::{AcquireContext, ExecId, RealBackend, Vfs, VfsAccess, VfsError, VfsRef};
+use runvil_harness_journal::Session;
 use runvil_host::client::WebSearchResource;
-use runvil_journal::Session;
 use runvil_types::{BoxFuture, Error, ErrorFact, InferenceBroker, ToolId, with_fact};
 use tokio::sync::OnceCell;
 
@@ -70,8 +70,8 @@ impl Routing {
     pub(super) async fn new(env: &mut ExecEnv) -> Result<Self, Error> {
         let runtime = &env.hooks.runtime;
         let search_rps = runtime.search_rate(env.request.model.search_rps)?;
-        if let Some(pinned) = &env.jstate.pinned {
-            let continuation = Continuation::for_run(env, &pinned.roster).await?;
+        if env.jstate.pinned.is_some() {
+            let continuation = Continuation::for_run(env)?;
             let services = Arc::new(Services::new(
                 runtime.clone(),
                 env.request.model.clone(),
@@ -132,7 +132,6 @@ impl Routing {
     pub(super) fn setup(
         self,
         session: Option<&Session>,
-        recorder: impl FnOnce() -> Arc<dyn RunRecorder>,
         args_json: String,
     ) -> Result<RunSetup, Error> {
         let timer = Arc::new(tokio::time::sleep);
@@ -143,7 +142,8 @@ impl Routing {
             }
             Self::Fresh { resolved } => Ok(match session {
                 Some(session) => session.setup(resolved.broker, timer),
-                None => RunSetup::new(recorder(), resolved.broker, timer).args(args_json),
+                None => RunSetup::new(Arc::new(DiscardRecorder::default()), resolved.broker, timer)
+                    .args(args_json),
             }),
         }
     }
@@ -301,7 +301,7 @@ impl Vfs for Workdir {
     }
 }
 
-pub(super) fn vfs(env: &ExecEnv) -> Result<VfsRef, Error> {
+pub(super) fn vfs(env: &ExecEnv) -> Result<Option<VfsRef>, Error> {
     let path = &env.request.workdir;
     if let Some(parent) = &env.jstate.pinned {
         if parent.agent["version"] != 1 {
@@ -323,22 +323,24 @@ pub(super) fn vfs(env: &ExecEnv) -> Result<VfsRef, Error> {
         {
             return Err(conflict("workspace replay requires the recorded workdir"));
         }
-        return Ok(vfs);
+        return Ok(Some(vfs));
     }
     if let Some(parent) = &env.jstate.pinned
         && (path.is_some() || parent.agent["policy"]["vfs"] == "workdir")
     {
-        return Ok(VfsRef::builder()
-            .mount(
-                "/",
-                Workdir {
-                    path: path.clone(),
-                    backend: None,
-                },
-            )
-            .build());
+        return Ok(Some(
+            VfsRef::builder()
+                .mount(
+                    "/",
+                    Workdir {
+                        path: path.clone(),
+                        backend: None,
+                    },
+                )
+                .build(),
+        ));
     }
-    super::build_vfs(path.as_deref())
+    path.as_deref().map(super::build_vfs).transpose()
 }
 
 #[cfg(test)]
@@ -725,7 +727,7 @@ mod tests {
             Continuation::default(),
         );
         let (roles, _) = services.local_models();
-        assert_eq!(roles[&ModelRole::Default].id().name(), "current");
+        assert_eq!(roles.selected_model.unwrap().name(), "current");
         services
             .prepare_tool(&ToolId::parse("std/read").unwrap())
             .await

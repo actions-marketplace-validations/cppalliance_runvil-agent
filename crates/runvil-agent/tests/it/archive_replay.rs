@@ -327,7 +327,7 @@ fn standalone_journal_replays_deleted_graph_and_preserves_edited_fork() {
 }
 
 #[test]
-fn replay_reads_the_current_local_model_catalog() {
+fn replay_reads_the_recorded_catalog_then_the_current_local_catalog() {
     let dir = TempDir::new().unwrap();
     fs::write(
         dir.path().join("catalog.md"),
@@ -347,7 +347,7 @@ var.count = #models.available('chat')
 ## Report
 
 ```lua
-return tostring(var.count)
+return tostring(var.count) .. ':' .. tostring(#models.available('chat'))
 ```
 ",
     )
@@ -380,11 +380,11 @@ return tostring(var.count)
             "--role",
             "fast=openai/secondary",
         ]),
-        "2\n"
+        "2:2\n"
     );
 
-    // Read the catalog inside the replayed prefix, then report the count
-    // outside it so a changed result does not itself cause divergence.
+    // Catalog replays its saved observation. Report makes the same query
+    // after the cutoff, so only its count follows the child's settings.
     let selected = run(&[
         "replay",
         "1",
@@ -394,8 +394,10 @@ return tostring(var.count)
         "openai/primary",
     ]);
     let unavailable = run(&["replay", "1", "--until-after", "Catalog", "--offline"]);
+    assert_eq!([selected, unavailable], ["2:1\n", "2:0\n"]);
+    // A full replay of the child preserves both generations of observations.
+    assert_eq!(run(&["replay", "2", "--offline"]), "2:1\n");
     assert_eq!(connections.load(Ordering::SeqCst), 0);
-    assert_eq!([selected, unavailable], ["1\n", "0\n"]);
 }
 
 const DIRECT_PROMPT: &str = "\

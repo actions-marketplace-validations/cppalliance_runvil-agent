@@ -51,7 +51,7 @@ Use `run`, `replay` or `continue` for `--stop-before`, `--stop-after`, `--step`,
 
 Replay requires a complete setup and prefix. Resupply trusted Plugins for setup and preludes. Recorded replies restore memory filesystem writes. After skipping an external Plugin call or render, Agent blocks live calls and renders across that Plugin's Packs because private state may differ. Bundled Plugins support continuation.
 
-If `fast` used A yesterday and uses B today, replay returns A's saved replies. New calls, including unanswered requests at the cutoff, use current settings and can send earlier messages and tool results to B. Providers may reject incompatible conversation data. `models.available()` sees today's local catalog, so branching on model details can diverge.
+If `fast` used A yesterday and uses B today, replay returns A's saved replies. New calls, including unanswered requests at the cutoff, use current settings and can send earlier messages and tool results to B. Providers may reject incompatible conversation data. `models.available()` returns the saved list inside the recorded prefix. The same query after the cutoff reads today's local catalog, which can be empty.
 
 ## Model Routing, Role Bindings, and `runvil models`
 
@@ -172,7 +172,7 @@ Use `--trace PATH` to write redacted JSONL while running. Locally `--trace` or `
 
 ### Close and copy a journal
 
-Let cancellation finish. After interruption keep the database, `-wal` and `-shm` together. Inspect before recording again: a fresh run marks a stale unfinished latest row failed.
+Let cancellation finish. After interruption keep the database, `-wal` and `-shm` together. Inspect before recording again: a fresh run marks a sole interrupted run failed, even if a newer child finished. With several unfinished runs Agent reports their IDs and refuses automatic cleanup. Choose another journal to start fresh.
 
 `journal checkpoint pending` or `facts.checkpoint_pending` means committed data may still be in the WAL. End old reads, then retry `Journal::checkpoint` or `PRAGMA main.wal_checkpoint(TRUNCATE)` on the original. Copy the main file alone only after success (`0, 0, 0`) with writers idle. For live journals use SQLite's backup API. Verify with `runs` and `inspect`.
 

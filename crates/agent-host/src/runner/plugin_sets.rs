@@ -5,11 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use runvil_harness::harness::{
-    HostResources, Plugin, PluginInfo, PluginReport, PluginSource, PromptSet, load_plugin,
-    load_plugin_file,
-};
+use runvil_harness::harness::{HostResources, Plugin, PluginInfo, PluginReport, PluginSource};
 use runvil_harness::{Host, PluginSet};
+use runvil_host::plugins::{load_plugin, load_plugin_file};
 use runvil_types::{Error, ErrorCode, ErrorFact, make_failure_error, with_fact};
 use serde_json::Value;
 
@@ -54,9 +52,7 @@ impl Selection {
         let (set, reports) = builder.build();
         let (active, warnings) = inspect_reports(&reports, self)?;
         let stateless_slots = set
-            .plugins()
-            .iter()
-            .enumerate()
+            .plugin_slots()
             .filter(|(_, plugin)| stateless_builtin(plugin))
             .map(|(slot, _)| slot)
             .collect();
@@ -167,19 +163,19 @@ pub(super) struct PluginSets {
 }
 
 // Plugin teardown can block or shut down a private runtime (notably Web).
-// Move the owned maps out before scheduling any detach or unload callbacks.
-fn retire<T: Send + 'static>(owned: T) {
-    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-        runtime.spawn_blocking(move || drop(owned));
-    }
+// Outside Tokio release inline. Dropping the task handle detaches the work.
+// Even waiting for it only releases our references, not other owners' Packs.
+pub(super) fn retire<T: Send + 'static>(owned: T) -> Option<tokio::task::JoinHandle<()>> {
+    let runtime = tokio::runtime::Handle::try_current().ok()?;
+    Some(runtime.spawn_blocking(move || drop(owned)))
 }
 
 impl Drop for PluginSets {
     fn drop(&mut self) {
-        retire((
+        drop(retire((
             std::mem::take(&mut self.selections),
             std::mem::take(&mut self.loads),
-        ));
+        )));
     }
 }
 
@@ -277,9 +273,7 @@ impl PluginSets {
             // a library can shadow a linked Plugin with the same name.
             let shipped = &loads[selection.files.len()..];
             let stateless_slots = set
-                .plugins()
-                .iter()
-                .enumerate()
+                .plugin_slots()
                 .filter(|(_, plugin)| {
                     stateless_builtin(plugin)
                         && shipped
@@ -361,7 +355,7 @@ impl Drop for HostScopeId {
             .unwrap_or_else(PoisonError::into_inner)
             .take()
         {
-            retire(hosts);
+            drop(retire(hosts));
         }
     }
 }
@@ -386,7 +380,7 @@ impl SharedRuntime {
                 .unwrap_or_else(PoisonError::into_inner)
                 .take();
             if let Some(hosts) = retired {
-                retire(hosts);
+                drop(retire(hosts));
             }
         }
     }
@@ -425,8 +419,7 @@ impl SharedRuntime {
             .provide(&mut resources, false, None, false)
             .map_err(|error| vec![error])?;
         let attach = || {
-            Host::builder(Arc::new(PromptSet::new()))
-                .with_plugins(approved.set.clone())
+            Host::from_plugins(approved.set.clone())
                 .with_resources(resources.clone())
                 .build()
         };
