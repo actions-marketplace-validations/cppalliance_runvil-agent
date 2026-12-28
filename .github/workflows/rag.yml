@@ -19,7 +19,7 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            runner: [self-hosted, Linux, X64, runvil]
+            runner: ubuntu-latest
           - os: windows-latest
             runner: [self-hosted, Windows, X64, runvil]
           - os: macos-latest
