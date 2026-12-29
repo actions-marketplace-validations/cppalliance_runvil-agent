@@ -7,15 +7,13 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
+use runvil_context::{InferenceBroker, OfflineBroker};
 use runvil_harness::harness::RunModels;
 use runvil_host::client::{
     Broker, BrokerConfig, BrokerPool, DEFAULT_BRAVE_BASE_URL, Endpoint, RateLimit,
     WebSearchResource,
 };
-use runvil_types::{
-    Error, ErrorCode, ErrorFact, InferenceBroker, ModelId, ModelRole, OfflineBroker, SecretString,
-    with_fact,
-};
+use runvil_types::{Error, ErrorCode, ErrorFact, ModelId, ModelRole, SecretString, with_fact};
 use url::Url;
 
 use crate::progress::RunCancel;
@@ -530,7 +528,7 @@ pub(super) fn non_empty_env(name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use runvil_types::InferenceRequest;
+    use runvil_context::InferenceRequest;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 

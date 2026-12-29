@@ -5,12 +5,13 @@ mod continuation;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use runvil_context::InferenceBroker;
 use runvil_harness::RunSetup;
 use runvil_harness::harness::{DiscardRecorder, HostResources, LiveServices, RunModels};
 use runvil_harness::vfs::{AcquireContext, ExecId, RealBackend, Vfs, VfsAccess, VfsError, VfsRef};
 use runvil_harness_journal::Session;
 use runvil_host::client::WebSearchResource;
-use runvil_types::{BoxFuture, Error, ErrorFact, InferenceBroker, ToolId, with_fact};
+use runvil_types::{BoxFuture, Error, ErrorFact, ToolId, with_fact};
 use tokio::sync::OnceCell;
 
 use self::continuation::Continuation;

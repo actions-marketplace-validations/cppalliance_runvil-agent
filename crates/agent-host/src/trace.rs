@@ -417,9 +417,10 @@ mod tests {
     use std::fs;
     use std::sync::Arc;
 
+    use runvil_context::OfflineBroker;
     use runvil_harness::harness::FindTextPrompt;
     use runvil_harness::{Harness, Host, RunSetup};
-    use runvil_types::{ErrorCode, OfflineBroker};
+    use runvil_types::ErrorCode;
     use tempfile::TempDir;
 
     use super::*;

@@ -2,8 +2,9 @@
 
 use std::process::Command;
 
+use runvil_context::InferenceBroker as _;
 use runvil_harness_journal::ForkPoint;
-use runvil_types::{InferenceBroker as _, ModelRole};
+use runvil_types::ModelRole;
 use tempfile::TempDir;
 
 use super::*;

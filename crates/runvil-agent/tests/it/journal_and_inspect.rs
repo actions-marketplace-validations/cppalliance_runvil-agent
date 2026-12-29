@@ -7,9 +7,9 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
+use runvil_context::OfflineBroker;
 use runvil_harness::{Harness, Host};
 use runvil_harness_journal::{Journal, Launch};
-use runvil_types::OfflineBroker;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
