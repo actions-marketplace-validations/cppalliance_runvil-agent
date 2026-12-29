@@ -309,8 +309,13 @@ async fn wait_for_daemon_exit(
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match probe_health(port, HEALTH_PROBE_TIMEOUT.min(remaining)).await {
-            Ok(health) if health.pid != expected_pid => return Ok(()),
-            Err(ServiceError::Io(err)) if err.kind() == ErrorKind::ConnectionRefused => {
+            Ok(health) if health.pid != expected_pid && !crate::process_running(expected_pid) => {
+                return Ok(());
+            }
+            Err(ServiceError::Io(err))
+                if err.kind() == ErrorKind::ConnectionRefused
+                    && !crate::process_running(expected_pid) =>
+            {
                 return Ok(());
             }
             _ => {}

@@ -59,6 +59,16 @@ pub(crate) async fn execute_service(args: ServiceArgs) -> Result<String, Diagnos
         ServiceAction::Status => run_service_status(&cfg, args.json).await,
         ServiceAction::Start => run_service_start(&cfg, args.json).await,
         ServiceAction::Stop => run_service_stop(args.json).await,
+        ServiceAction::Kill => {
+            let killed = agent_service::kill_local_processes()
+                .await
+                .map_err(|err| map_service_error(&ServiceError::Io(err)))?;
+            if args.json {
+                Ok(format_json_line(&serde_json::json!({ "killed": killed })))
+            } else {
+                Ok(format!("Stopped {killed} local Runvil process(es).\n"))
+            }
+        }
     }
 }
 

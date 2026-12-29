@@ -179,6 +179,10 @@ pub(crate) enum ServiceAction {
     Start,
     #[command(about = "Gracefully stop the running `runvil serve` daemon")]
     Stop,
+    #[command(
+        about = "Force-stop all local servers and discovered bridges using this executable, interrupting jobs"
+    )]
+    Kill,
 }
 
 #[derive(Debug, PartialEq, Eq, Args)]

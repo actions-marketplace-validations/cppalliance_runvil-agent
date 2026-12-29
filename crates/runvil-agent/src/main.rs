@@ -68,7 +68,13 @@ fn main() -> ExitCode {
         eprintln!("error[runtime.init]: failed to initialize Tokio runtime");
         return diagnostics::exit_code(ExitKind::Runtime);
     };
-    rt.block_on(dispatch(outcome))
+    let bridge = matches!(outcome, ParseOutcome::Mcp(_));
+    let status = rt.block_on(dispatch(outcome));
+    if bridge {
+        // A blocking stdin read can outlive the relay while the editor owns the pipe.
+        rt.shutdown_background();
+    }
+    status
 }
 
 async fn dispatch(outcome: ParseOutcome) -> ExitCode {

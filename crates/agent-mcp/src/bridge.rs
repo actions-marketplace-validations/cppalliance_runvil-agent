@@ -62,13 +62,24 @@ impl Default for BridgeOptions {
 /// # Errors
 /// Returns [`McpError`] if daemon resolution, transport setup or output fails.
 pub async fn run_stdio_bridge(options: BridgeOptions) -> Result<(), McpError> {
-    let http = client::connect(resolve_target_url(&options).await?).await?;
+    let (url, local) = resolve_target_url(&options).await?;
+    let http = client::connect(url).await?;
     let (input, output) = stdio_pipes();
-    relay(AsyncRwTransport::new_server(input, output), http).await?;
+    let pump = relay(AsyncRwTransport::new_server(input, output), http);
+    if let Some((dir, daemon)) = local {
+        tokio::select! {
+            result = pump => result?,
+            () = agent_service::wait_for_replacement(&dir, &daemon) => {}
+        }
+    } else {
+        pump.await?;
+    }
     Ok(())
 }
 
-async fn resolve_target_url(options: &BridgeOptions) -> Result<String, McpError> {
+async fn resolve_target_url(
+    options: &BridgeOptions,
+) -> Result<(String, Option<(PathBuf, agent_service::DaemonInfo)>), McpError> {
     crate::server::validate_launch(options.idle_timeout_secs, options.search_rps)?;
     if let Some(ref explicit) = options.url {
         let trimmed = explicit.trim();
@@ -78,7 +89,7 @@ async fn resolve_target_url(options: &BridgeOptions) -> Result<String, McpError>
             && matches!(url.scheme(), "http" | "https")
             && url.has_host()
         {
-            return Ok(url.into());
+            return Ok((url.into(), None));
         }
         return Err(McpError::Config(
             "invalid MCP URL (expected http:// or https:// with a host)".into(),
@@ -92,7 +103,7 @@ async fn resolve_target_url(options: &BridgeOptions) -> Result<String, McpError>
                 "no live `runvil serve` daemon found (start one with `runvil serve` or omit `--no-autostart`)",
             )));
         };
-        return Ok(info.mcp_url());
+        return Ok((info.mcp_url(), Some((dir, info))));
     }
 
     let cfg = ServiceConfig {
@@ -100,11 +111,11 @@ async fn resolve_target_url(options: &BridgeOptions) -> Result<String, McpError>
         idle_timeout_secs: options.idle_timeout_secs,
         search_rps: options.search_rps,
         no_keyring: options.no_keyring,
-        run_dir: Some(dir),
+        run_dir: Some(dir.clone()),
         exe_path: None,
     };
     let info = ensure_running(&cfg).await?;
-    Ok(info.mcp_url())
+    Ok((info.mcp_url(), Some((dir, info))))
 }
 
 // A successful send can mean only that an SSE stream opened. Track requests
@@ -241,7 +252,7 @@ mod tests {
         }
         options.search_rps = Some(1.0);
         assert_eq!(
-            resolve_target_url(&options).await.unwrap(),
+            resolve_target_url(&options).await.unwrap().0,
             "https://localhost:8123/mcp"
         );
     }

@@ -49,6 +49,14 @@ Replace `runvil_continue` with `runvil_replay` and `runvil_step` with `runvil_re
 
 `runvil service install` accepts `--port`, `--search-rps` and `--no-keyring`. Use `runvil service status`, `start`, `stop` or `uninstall`. Service commands accept `--json`. Before restarting to pick up changed credentials, outbound servers or Plugins, finish outstanding jobs and save any results you need. A restart invalidates daemon handles.
 
+### Shutting down during development
+
+Disable automatic MCP reconnect in your editor first. A newly launched `runvil mcp` can start another daemon even after uninstall. For clients that should connect only to an existing daemon, use `runvil mcp --no-autostart`.
+
+Use `runvil service stop` for a graceful shutdown, or `runvil service uninstall` to also remove logon registration. The editor starts each stdio bridge. Bridges using local discovery check once a second and exit when their daemon exits or its discovery record disappears or changes. They can exit shortly after the command returns. Closing the editor's input pipe also lets the bridge finish pending replies and exit.
+
+If processes linger, `runvil service kill` forcibly stops visible `serve` and local `mcp` processes running from this executable path, including orphans across run directories. This interrupts active jobs and leaves logon registration in place. Bridges configured with an explicit URL are excluded. The JSON result reports the number stopped in `killed`. The command takes one snapshot, so clients can launch new processes afterward.
+
 Installation checks for active jobs before changing the service. If it finds any, wait for them to finish and retry. Installation replaces an idle daemon and waits for the configured port to answer. Port zero selects the configured default for installation and an OS-assigned port for a transient launch. On Windows, unset `RUNVIL_RUN_DIR` for installation so the scheduled task and the CLI use the same directory.
 
 The bridge starts a daemon with a 30 minute idle timeout by default. The countdown starts after the last request or job completion, whichever comes later. An installed service stays up between jobs. New discovery records use an RFC 3339 string for `started_at`; older records may contain Unix seconds as text.
