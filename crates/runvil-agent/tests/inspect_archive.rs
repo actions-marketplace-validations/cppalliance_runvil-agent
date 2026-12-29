@@ -72,8 +72,8 @@ async fn cli_rounds_preserve_aliases_and_avoid_sidecar_leaks_live_and_standalone
     let archive = TempDir::new().unwrap();
     let prompt = "---\nname: chat\ndescription: Two model roles\nrunvil: 0\nuses: [web]\n---\n\n\
                   ## Chat\n\n```lua\n\
-                  tools.offer('web/search')\nmessages:user('first-private-message')\nmodels.loop()\n\
-                  models.use('strong', {max_tokens=64})\nmessages:user('second-private-message')\n\
+                  tools.offer('web/search')\ncontext:user('first-private-message')\nmodels.loop()\n\
+                  models.use('strong', {max_tokens=64})\ncontext:user('second-private-message')\n\
                   models.loop()\nreturn 'ok'\n```\n";
     fs::write(original.path().join("chat.md"), prompt).unwrap();
     let (provider, ready, release) = two_round_provider();

@@ -34,7 +34,7 @@ local function failure(f)
   return err.kind .. "|" .. tostring(err.finish_reason)
 end
 local one = failure(function() models.infer("a") end)
-messages:user("b")
+context:user("b")
 local two = failure(function() models.loop() end)
 return one .. "," .. two
 ```
@@ -100,16 +100,13 @@ local echo = tools.adhoc({
   return args.value
 end)
 tools.offer(echo)
-messages:user("read both")
-models.loop()
+context:user("read both")
+assert(models.loop() == "read")
 assert(count == 2)
-assert(#messages[2].tool_calls == 2)
-assert(messages[2].content == "working")
-messages:replace(2, 2, messages[2])
-messages:user("confirm")
-models.loop()
+context:user("confirm")
+local answer = models.loop()
 assert(count == 2)
-return messages[#messages].content
+return answer
 ```
 "#,
     )
@@ -135,13 +132,17 @@ return messages[#messages].content
             let start = input.iter().position(|part| part["id"] == "r").unwrap();
             assert_eq!(input[start]["encrypted_content"], "private-marker");
             assert_eq!(input[start + 1]["phase"], "commentary");
+            assert_eq!(input[start + 1]["content"][0]["text"], "working");
+            assert_eq!(input[start + 2]["call_id"], "a");
+            assert_eq!(input[start + 3]["call_id"], "b");
             for (i, id, value) in [(4, "a", "one"), (5, "b", "two")] {
                 assert_eq!(input[start + i]["type"], "function_call_output");
                 assert_eq!(input[start + i]["call_id"], id);
                 assert!(input[start + i]["output"].to_string().contains(value));
             }
+            let answer = if step == 1 { "read" } else { "done" };
             json!([{"type":"message","role":"assistant","id":format!("answer-{step}"),
-                "content":[{"type":"output_text","text":"done"}]}])
+                "content":[{"type":"output_text","text":answer}]}])
         };
         let terminal = json!({"type":"response.completed","response":{"status":"completed","error":null,"output":output}});
         let sse = format!("data: {terminal}\n\n");

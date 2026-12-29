@@ -288,9 +288,8 @@ fn keyless_loopback_model_calls_brave_search_in_models_loop() {
          ## Research\n\n\
          ```lua\n\
          tools.offer('web/search')\n\
-         messages:user('need-web-search:runvil')\n\
-         models.loop()\n\
-         return messages[#messages].content\n\
+         context:user('need-web-search:runvil')\n\
+         return models.loop()\n\
          ```\n",
     )
     .unwrap();
