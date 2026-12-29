@@ -37,6 +37,13 @@ const ALLOWED: &[Allowed] = &[
         recorded: 14,
         reason: "clap command-line flag table mirroring the documented inspect flags",
     },
+    Allowed {
+        krate: "crates/agent-host",
+        name: "RunRequest",
+        limit: Limit::Fields,
+        recorded: 13,
+        reason: "holds execution options including the optional per-run task concurrency ceiling",
+    },
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

@@ -15,7 +15,7 @@ mod routing_tests;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -186,6 +186,8 @@ pub struct RunRequest {
     pub workdir: Option<PathBuf>,
     /// Hard wall-clock timeout in seconds.
     pub timeout: Option<NonZeroU64>,
+    /// Optional per-run task concurrency ceiling (defaults to Runvil's built-in 8).
+    pub max_concurrency: Option<NonZeroUsize>,
     /// Optional JSONL trace destination.
     pub trace: Option<TraceTarget>,
     /// Plugin search and allowlist options. A started runtime accepts the
@@ -1270,7 +1272,19 @@ async fn build_run_setup(
         Some(resources) => setup.resources(resources),
         None => setup,
     };
+    let setup = apply_max_concurrency(setup, env.request.max_concurrency);
     Ok((setup, trace_recorder))
+}
+
+fn apply_max_concurrency(setup: RunSetup, max_concurrency: Option<NonZeroUsize>) -> RunSetup {
+    match max_concurrency {
+        Some(max) => {
+            let mut limits = setup.limits;
+            limits.max_concurrency = max;
+            setup.limits(limits)
+        }
+        None => setup,
+    }
 }
 
 async fn drive_and_finalize(
@@ -2907,6 +2921,26 @@ mod tests {
             result.unwrap_err().kind(),
             HostError::Interrupted { signal: "CANCEL" }
         ));
+    }
+
+    #[test]
+    fn max_concurrency_overrides_default_run_limit() {
+        let setup = || {
+            RunSetup::new(
+                Arc::new(runvil_harness::harness::DiscardRecorder::default()),
+                Arc::new(runvil_context::OfflineBroker),
+                Arc::new(tokio::time::sleep),
+            )
+        };
+        let default_limit = apply_max_concurrency(setup(), None).limits.max_concurrency;
+        assert_eq!(default_limit.get(), 8);
+        let override_limit = NonZeroUsize::new(20).expect("positive");
+        assert_eq!(
+            apply_max_concurrency(setup(), Some(override_limit))
+                .limits
+                .max_concurrency,
+            override_limit
+        );
     }
 
     fn test_request(prompt: PathBuf) -> RunRequest {

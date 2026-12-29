@@ -16,6 +16,7 @@ pub(crate) async fn execute_serve(args: ServeArgs) -> Result<(), Diagnostic> {
         port: args.port.unwrap_or_else(default_port),
         idle_timeout_secs: args.idle_timeout.map(std::num::NonZeroU64::get),
         search_rps: args.search_rps,
+        max_concurrency: args.max_concurrency,
         no_keyring: args.no_keyring,
         run_dir: None,
         credentials_dir: None,
@@ -34,6 +35,7 @@ pub(crate) async fn execute_mcp(args: McpArgs) -> Result<(), Diagnostic> {
             std::num::NonZeroU64::get,
         )),
         search_rps: args.search_rps,
+        max_concurrency: args.max_concurrency,
         no_keyring: args.no_keyring,
         run_dir: None,
     };
@@ -48,6 +50,7 @@ pub(crate) async fn execute_service(args: ServiceArgs) -> Result<String, Diagnos
         port,
         idle_timeout_secs: None,
         search_rps: args.search_rps,
+        max_concurrency: args.max_concurrency,
         no_keyring: args.no_keyring,
         run_dir: None,
         exe_path: None,

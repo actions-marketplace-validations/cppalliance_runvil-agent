@@ -5,6 +5,7 @@ use std::env;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write as _};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
@@ -37,6 +38,8 @@ pub struct ServiceConfig {
     pub idle_timeout_secs: Option<u64>,
     /// Optional positive finite search rate limit passed as `--search-rps`.
     pub search_rps: Option<f64>,
+    /// Optional per-run task concurrency ceiling passed as `--max-concurrency`.
+    pub max_concurrency: Option<NonZeroUsize>,
     /// When `true`, passes `--no-keyring` to the daemon process.
     pub no_keyring: bool,
     /// Override for the runtime state directory containing `daemon.json` and
@@ -53,6 +56,7 @@ impl Default for ServiceConfig {
             port: default_port(),
             idle_timeout_secs: Some(DEFAULT_IDLE_TIMEOUT_SECS),
             search_rps: None,
+            max_concurrency: None,
             no_keyring: false,
             run_dir: None,
             exe_path: None,
@@ -330,6 +334,10 @@ fn build_serve_args_for_port(config: &ServiceConfig, port: u16) -> Vec<String> {
         args.push(String::from("--search-rps"));
         args.push(rps.to_string());
     }
+    if let Some(max) = config.max_concurrency {
+        args.push(String::from("--max-concurrency"));
+        args.push(max.to_string());
+    }
     if config.no_keyring {
         args.push(String::from("--no-keyring"));
     }
@@ -502,6 +510,7 @@ mod tests {
             port: 0,
             idle_timeout_secs: Some(900),
             search_rps: Some(1.5),
+            max_concurrency: NonZeroUsize::new(20),
             no_keyring: true,
             run_dir: None,
             exe_path: None,
@@ -519,6 +528,8 @@ mod tests {
                 "900",
                 "--search-rps",
                 "1.5",
+                "--max-concurrency",
+                "20",
                 "--no-keyring",
             ]
         );

@@ -66,6 +66,13 @@ pub(crate) struct ServeArgs {
     )]
     pub(crate) search_rps: Option<f64>,
     #[arg(
+        long = "max-concurrency",
+        value_name = "N",
+        value_parser = parse_positive_usize,
+        help = "Per-run task concurrency ceiling (default 8)"
+    )]
+    pub(crate) max_concurrency: Option<NonZeroUsize>,
+    #[arg(
         long = "no-keyring",
         help = "Skip OS keyring and encrypted vault credential lookups"
     )]
@@ -115,6 +122,13 @@ pub(crate) struct McpArgs {
     )]
     pub(crate) search_rps: Option<f64>,
     #[arg(
+        long = "max-concurrency",
+        value_name = "N",
+        value_parser = parse_positive_usize,
+        help = "Per-run task concurrency ceiling when auto-starting `runvil serve` (default 8)"
+    )]
+    pub(crate) max_concurrency: Option<NonZeroUsize>,
+    #[arg(
         long = "no-keyring",
         help = "Skip OS keyring lookups when auto-starting `runvil serve`"
     )]
@@ -148,6 +162,14 @@ pub(crate) struct ServiceArgs {
         help = "Brave requests per second per key for the installed background service"
     )]
     pub(crate) search_rps: Option<f64>,
+    #[arg(
+        long = "max-concurrency",
+        global = true,
+        value_name = "N",
+        value_parser = parse_positive_usize,
+        help = "Per-run task concurrency ceiling for the installed background service (default 8)"
+    )]
+    pub(crate) max_concurrency: Option<NonZeroUsize>,
     #[arg(
         long = "no-keyring",
         global = true,
@@ -528,6 +550,7 @@ impl CommonRunArgs {
             include_dirs: self.include_dirs,
             workdir: self.workdir,
             timeout: self.timeout,
+            max_concurrency: None,
             trace: self.trace,
             plugins: PluginOptions {
                 dirs: self.plugin_dirs,
@@ -1833,6 +1856,7 @@ mod tests {
                     include_dirs: vec![PathBuf::from("./prompts"), PathBuf::from("./shared")],
                     workdir: Some(PathBuf::from("/tmp/work")),
                     timeout: NonZeroU64::new(180),
+                    max_concurrency: None,
                     trace: Some(TraceTarget::File(PathBuf::from("trace.jsonl"))),
                     plugins: PluginOptions {
                         dirs: vec![PathBuf::from("./plugins")],
@@ -2151,6 +2175,8 @@ mod tests {
             "600",
             "--search-rps",
             "2.5",
+            "--max-concurrency",
+            "20",
             "--no-keyring",
         ])
         .unwrap();
@@ -2160,6 +2186,7 @@ mod tests {
                 port: Some(8199),
                 idle_timeout: NonZeroU64::new(600),
                 search_rps: Some(2.5),
+                max_concurrency: NonZeroUsize::new(20),
                 no_keyring: true,
                 error_format: ErrorFormat::Text,
             }))
@@ -2180,6 +2207,7 @@ mod tests {
                 no_autostart: true,
                 idle_timeout: None,
                 search_rps: None,
+                max_concurrency: None,
                 no_keyring: false,
                 error_format: ErrorFormat::Text,
             }))
@@ -2192,10 +2220,35 @@ mod tests {
                 action: ServiceAction::Status,
                 port: Some(8195),
                 search_rps: None,
+                max_concurrency: None,
                 no_keyring: false,
                 json: true,
                 error_format: ErrorFormat::Text,
             }))
         );
+
+        let mcp_conc = parse(["mcp", "--max-concurrency", "12"]).unwrap();
+        assert!(matches!(
+            mcp_conc,
+            ParseOutcome::Mcp(args) if args.max_concurrency == NonZeroUsize::new(12)
+        ));
+        let svc_conc = parse(["service", "install", "--max-concurrency", "16"]).unwrap();
+        assert!(matches!(
+            svc_conc,
+            ParseOutcome::Service(args)
+                if args.action == ServiceAction::Install
+                    && args.max_concurrency == NonZeroUsize::new(16)
+        ));
+        for prefix in [&["serve"][..], &["mcp"][..], &["service", "install"][..]] {
+            for bad in ["0", "abc"] {
+                let err =
+                    parse(prefix.iter().copied().chain(["--max-concurrency", bad])).unwrap_err();
+                assert!(
+                    err.message.contains("--max-concurrency"),
+                    "unexpected error for {prefix:?} {bad:?}: {}",
+                    err.message
+                );
+            }
+        }
     }
 }

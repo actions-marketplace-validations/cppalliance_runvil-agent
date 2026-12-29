@@ -54,6 +54,8 @@ pub struct ServeOptions {
     pub idle_timeout_secs: Option<u64>,
     /// Optional per-key search rate passed to the Web Plugin for each run.
     pub search_rps: Option<f64>,
+    /// Optional per-run task concurrency ceiling (defaults to Runvil's built-in 8).
+    pub max_concurrency: Option<std::num::NonZeroUsize>,
     /// Disable OS keyring / encrypted vault credential reads.
     pub no_keyring: bool,
     /// Optional directory for `daemon.json` (defaults to [`agent_service::run_dir`]).
@@ -70,6 +72,7 @@ impl Default for ServeOptions {
             port: DEFAULT_PORT,
             idle_timeout_secs: None,
             search_rps: None,
+            max_concurrency: None,
             no_keyring: false,
             run_dir: None,
             credentials_dir: None,
@@ -209,6 +212,7 @@ pub async fn start_server(options: ServeOptions) -> Result<ServerHandle, McpErro
         jobs: JobRegistry::new(),
         no_keyring: options.no_keyring,
         default_search_rps: options.search_rps,
+        default_max_concurrency: options.max_concurrency,
         credentials_dir: options.credentials_dir,
     };
     let jobs = Arc::clone(&tools.jobs);

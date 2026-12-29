@@ -36,6 +36,8 @@ pub struct BridgeOptions {
     pub idle_timeout_secs: Option<u64>,
     /// Optional default Brave Search RPS limit passed when auto-starting.
     pub search_rps: Option<f64>,
+    /// Optional per-run task concurrency ceiling passed when auto-starting.
+    pub max_concurrency: Option<std::num::NonZeroUsize>,
     /// Optional `--no-keyring` flag passed when auto-starting.
     pub no_keyring: bool,
     /// Optional override for `daemon.json` run directory.
@@ -50,6 +52,7 @@ impl Default for BridgeOptions {
             no_autostart: false,
             idle_timeout_secs: Some(agent_service::DEFAULT_IDLE_TIMEOUT_SECS),
             search_rps: None,
+            max_concurrency: None,
             no_keyring: false,
             run_dir: None,
         }
@@ -110,6 +113,7 @@ async fn resolve_target_url(
         port: options.port,
         idle_timeout_secs: options.idle_timeout_secs,
         search_rps: options.search_rps,
+        max_concurrency: options.max_concurrency,
         no_keyring: options.no_keyring,
         run_dir: Some(dir.clone()),
         exe_path: None,

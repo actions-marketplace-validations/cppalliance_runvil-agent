@@ -32,6 +32,7 @@ pub(crate) struct ToolContext {
     pub(crate) jobs: Arc<JobRegistry>,
     pub(crate) no_keyring: bool,
     pub(crate) default_search_rps: Option<f64>,
+    pub(crate) default_max_concurrency: Option<std::num::NonZeroUsize>,
     pub(crate) credentials_dir: Option<PathBuf>,
 }
 
@@ -282,6 +283,7 @@ impl ToolContext {
                 .collect(),
             trace: string(args, "trace").map(resolve).map(TraceTarget::File),
             timeout: number(args, "timeout_seconds").and_then(NonZeroU64::new),
+            max_concurrency: self.default_max_concurrency,
             model: ModelOptions {
                 model: string(args, "model").map(str::to_owned),
                 offline: args.get("offline") == Some(&Value::Bool(true)),
@@ -534,6 +536,7 @@ mod tests {
             jobs: JobRegistry::new(),
             no_keyring: false,
             default_search_rps: None,
+            default_max_concurrency: None,
             credentials_dir: Some(vault),
         };
         let mut args = Map::new();
@@ -587,5 +590,22 @@ mod tests {
                 Some(PathBuf::from(":memory:"))
             );
         }
+    }
+
+    #[test]
+    fn request_propagates_default_max_concurrency() {
+        let ctx = ToolContext {
+            runtime: agent_host::SharedRuntime::new(),
+            workspaces: Arc::default(),
+            jobs: JobRegistry::new(),
+            no_keyring: false,
+            default_search_rps: None,
+            default_max_concurrency: std::num::NonZeroUsize::new(20),
+            credentials_dir: None,
+        };
+        let mut args = Map::new();
+        args.insert("prompt".into(), json!("task.md"));
+        let req = ctx.request(&args, false).unwrap();
+        assert_eq!(req.max_concurrency, std::num::NonZeroUsize::new(20));
     }
 }

@@ -773,6 +773,20 @@ mod tests {
         assert_eq!(args, ["serve", "--port", &service.port.to_string()]);
         let xml = render_windows_task_xml(Path::new("runvil.exe"), &args, None);
         assert!(xml.contains(&format!("serve --port {}</Arguments>", service.port)));
+        let custom = persistent_config(&ServiceConfig {
+            max_concurrency: std::num::NonZeroUsize::new(16),
+            ..transient
+        });
+        assert_eq!(
+            build_serve_args(&custom),
+            [
+                "serve",
+                "--port",
+                &custom.port.to_string(),
+                "--max-concurrency",
+                "16",
+            ]
+        );
     }
 
     #[cfg(target_os = "windows")]
