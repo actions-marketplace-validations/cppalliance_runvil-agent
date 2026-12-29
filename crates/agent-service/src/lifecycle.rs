@@ -887,9 +887,10 @@ mod tests {
         ] {
             let dir = TempDir::new().expect("tempdir");
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let pid = (u32::from(u16::MAX) + 1) * 1000;
             let info = DaemonInfo {
                 port: listener.local_addr().expect("addr").port(),
-                pid: 88,
+                pid,
                 token: "fixture".into(),
                 version: version.into(),
                 build_id: current_build_id(),
@@ -898,7 +899,7 @@ mod tests {
             write_daemon_file(dir.path(), &info).expect("write");
             let server = tokio::spawn(async move {
                 for active in jobs {
-                    let health = make_health(version, &current_build_id(), active, 88);
+                    let health = make_health(version, &current_build_id(), active, pid);
                     answer_health(&listener, &health).await;
                 }
                 if let Some(status) = shutdown_status {
