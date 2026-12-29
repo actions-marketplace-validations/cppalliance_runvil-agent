@@ -18,6 +18,7 @@ mod error;
 mod lifecycle;
 mod os;
 mod probe;
+mod processes;
 
 pub use crate::discovery::DEFAULT_IDLE_TIMEOUT_SECS;
 pub use crate::discovery::DEFAULT_PORT;
@@ -32,99 +33,6 @@ pub use crate::error::ServiceError;
 pub use crate::lifecycle::ensure_running;
 pub use crate::lifecycle::read_live_daemon;
 pub use crate::lifecycle::stop_daemon;
-
-/// Wait until the discovered daemon loses ownership of its run directory.
-pub async fn wait_for_replacement(dir: &std::path::Path, daemon: &DaemonInfo) {
-    loop {
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        if let Ok(current) = discovery::read_daemon_file(dir)
-            && current.as_ref() != Some(daemon)
-        {
-            return;
-        }
-        if !process_running(daemon.pid) {
-            return;
-        }
-    }
-}
-
-fn process_running(id: u32) -> bool {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-    let pid = Pid::from_u32(id);
-    let mut system = System::new();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[pid]),
-        true,
-        ProcessRefreshKind::nothing(),
-    );
-    system
-        .process(pid)
-        .is_some_and(|p| p.status() != sysinfo::ProcessStatus::Zombie)
-}
-
-/// Force-stop local server and bridge processes from this executable.
-pub async fn kill_local_processes() -> std::io::Result<usize> {
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-    let exe = std::env::current_exe()?.canonicalize()?;
-    let mut system = System::new();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing()
-            .with_exe(UpdateKind::Always)
-            .with_cmd(UpdateKind::Always),
-    );
-    let mut targets = Vec::new();
-    for (pid, process) in system.processes() {
-        let args = process.cmd();
-        if pid.as_u32() == std::process::id()
-            || !is_local_target(args)
-            || process
-                .exe()
-                .and_then(|path| path.canonicalize().ok())
-                .as_ref()
-                != Some(&exe)
-        {
-            continue;
-        }
-        process.kill();
-        targets.push(pid.as_u32());
-    }
-    let count = targets.len();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        targets.retain(|id| process_running(*id));
-        if targets.is_empty() {
-            return Ok(count);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(std::io::Error::other(format!("still running: {targets:?}")));
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-}
-
-fn is_local_target(args: &[std::ffi::OsString]) -> bool {
-    match args.get(1).and_then(|arg| arg.to_str()) {
-        Some("serve") => true,
-        Some("mcp") => !args
-            .iter()
-            .any(|arg| arg == "--url" || arg.to_string_lossy().starts_with("--url=")),
-        _ => false,
-    }
-}
-
-#[test]
-fn local_kill_scope() {
-    let matches =
-        |line: &str| is_local_target(&line.split_whitespace().map(Into::into).collect::<Vec<_>>());
-    assert!(matches("runvil serve --port 8190"));
-    assert!(matches("runvil mcp"));
-    assert!(!matches("runvil mcp --url=http://localhost"));
-    assert!(!matches("runvil mcp --url http://localhost"));
-    assert!(!matches("runvil service kill"));
-    assert!(!matches("runvil run serve"));
-}
 pub use crate::os::ServiceStatus;
 pub use crate::os::cursor_http_mcp_snippet;
 pub use crate::os::install_service;
@@ -133,3 +41,5 @@ pub use crate::os::uninstall_service;
 pub use crate::probe::HealthSnapshot;
 pub use crate::probe::probe_health;
 pub use crate::probe::request_shutdown;
+pub use crate::processes::kill_local_processes;
+pub use crate::processes::wait_for_replacement;

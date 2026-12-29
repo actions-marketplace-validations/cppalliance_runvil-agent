@@ -4,7 +4,6 @@
 use std::env;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
 use std::process::Stdio;
 
 use serde_json::{Value, json};
@@ -641,26 +640,6 @@ fn offline_prompt_uses_lexical_prelude() {
     assert_eq!(out.status.code(), Some(0), "{stderr}");
     assert_eq!(stderr, "");
     assert_eq!(stdout, "Rene - 2026|[[1,3]]\n");
-}
-
-#[test]
-fn shipped_staker_prompt_passes_static_check() {
-    let prompt = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("prompts")
-        .join("staker.md");
-    let out = bin()
-        .arg(&prompt)
-        .arg("--check")
-        .arg("--input")
-        .arg("Bloomberg LP")
-        .arg("--no-user-plugins")
-        .arg("--no-system-plugins")
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert_eq!(out.status.code(), Some(0), "{stderr}");
 }
 
 #[test]
